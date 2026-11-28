@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.*
+.env.txt
+.env.local
+!.env.example
+
+# Runtime caches, user accounts, and session stores
+.cache/
+data/
+
+# Build, coverage & test outputs
+dist/
+build/
+coverage/
+.nyc_output/
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+tmp/
+temp/
+uploads/
+
+# Prevent accidentally committing uploaded research PDFs
+*.pdf
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

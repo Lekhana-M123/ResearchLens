@@ -1,0 +1,24 @@
+{
+  "name": "researchlens-a13",
+  "version": "1.0.0",
+  "description": "ResearchLens – Summarize 10 or more passages extracted from a research paper and present them in a simplified knowledge graph.",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "build": "node scripts/verify-build.mjs",
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node tests/researchlens-a13.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.12"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "cytoscape": "^3.35.0",
+    "express": "^5.3.0",
+    "multer": "^2.5.0",
+    "unpdf": "^2.2.2"
+  }
+}
