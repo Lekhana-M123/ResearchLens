@@ -14,14 +14,14 @@ ResearchLens is a web application that accepts a research paper PDF, extracts **
 - **Simplified Interactive Research Knowledge Graph**: Builds an interactive Cytoscape flow diagram (*Research Domain → Problem/Topic → Methodology → Dataset/Setup → Evaluation Metrics → Key Findings*) consolidating duplicate acronyms, removing generic filler nodes, and normalizing directional arrows.
 - **Full Provenance & Evidence Inspector**: Clicking any concept block or directional arrow displays its explanation, supporting passage IDs, exact PDF page numbers, and verbatim supporting text, plus section filtering and search across passage cards.
 - **Publication-Grade PDF Report**: Generates a structured multi-page A4 PDF report (`Cover Page + Table of Contents`, `Research Paper Overview`, `Two-Column Passages & Summaries`, `Vector Knowledge Graph Diagram`, `Key Research Concepts`, `Relationship Analysis`, and `Evidence & References`).
-- **Session Authentication**: Protects `/analyzer` and `/api/jobs*` endpoints using Node `scrypt` password hashing, `timingSafeEqual` verification, and `HttpOnly` session cookies (`Secure` automatically enabled behind HTTPS proxies).
+- **PostgreSQL-Backed Authentication & Persistent Sessions**: Stores user accounts (`scrypt` salted password hashes + `timingSafeEqual` verification) and SHA-256 hashed session tokens with automatic expiration in PostgreSQL via `DATABASE_URL`, using `HttpOnly` session cookies (`Secure` automatically enabled behind HTTPS proxies).
 
 ---
 
 ## Technology Stack
 
 - **Runtime**: Node.js `>= 20.12` (ES Modules)
-- **Backend**: Express `^5.3.0`, Multer `^2.5.0` (in-memory PDF upload handling), `unpdf` `^2.2.2` (`pdf.js` extraction), `@google/genai` `^3.6.1` (server-side Gemini API integration), native `node:crypto` (`scrypt` auth & SHA-256 hashing), zero-dependency PDF 1.4 vector report generator
+- **Backend**: Express `^5.3.0`, PostgreSQL (`pg` connection pool), Multer `^2.5.0` (in-memory PDF upload handling), `unpdf` `^2.2.2` (`pdf.js` extraction), `@google/genai` `^3.6.1` (server-side Gemini API integration), native `node:crypto` (`scrypt` auth & SHA-256 hashing), zero-dependency PDF 1.4 vector report generator
 - **Frontend**: Vanilla HTML5, CSS3, ES2022 Modules (`public/index.html`, `public/styles.css`, `public/app.js`), Cytoscape.js `^3.35.0`
 
 ---
@@ -37,9 +37,10 @@ ResearchLens/
 ├── scripts/
 │   └── verify-build.mjs         # Production build & security verification (`npm run build`)
 ├── src/
-│   ├── auth.js                  # scrypt password hashing, persistent sessions & cookies
-│   ├── cache.js                 # Optional JSON cache helper
+│   ├── auth.js                  # scrypt password hashing & PostgreSQL-backed sessions/cookies
+│   ├── cache.js                 # Optional JSON cache helper for PDF text extraction
 │   ├── config.js                # Environment configuration loader
+│   ├── db.js                    # PostgreSQL connection pool & idempotent startup schema init
 │   ├── extract.js               # Page-by-page PDF text extraction (`unpdf`)
 │   ├── gemini.js                # Batched passage summarization & graph extraction
 │   ├── graph.js                 # Concept deduplication, arrow normalization & validation
@@ -48,9 +49,9 @@ ResearchLens/
 │   ├── pdf-report.js            # Multi-page A4 academic PDF report & vector graph builder
 │   └── text-utils.js            # Text normalization, acronym matching & sentence helpers
 ├── tests/
-│   └── researchlens-a13.test.mjs # Self-contained end-to-end automated test suite
+│   └── researchlens-a13.test.mjs # Automated auth, persistence, extraction & graph test suite
 ├── .env.example                 # Template of environment variables (safe to commit)
-├── .gitignore                   # Excludes .env, .cache, node_modules, logs, and PDFs
+├── .gitignore                   # Excludes .env, .cache, .pgdata, node_modules, logs & PDFs
 ├── package.json                 # Dependencies and npm scripts
 └── server.js                    # Express HTTP entry point & API routes
 ```
@@ -66,7 +67,7 @@ ResearchLens/
    *(or `npm install`)*
 
 2. **Configure environment variables**:
-   Copy `.env.example` to `.env` and add your Gemini API key:
+   Copy `.env.example` to `.env` and configure your keys:
    ```bash
    cp .env.example .env
    ```
@@ -74,8 +75,10 @@ ResearchLens/
    ```env
    GEMINI_API_KEY=your_gemini_api_key_here
    GEMINI_MODEL=gemini-3.5-flash-lite
+   DATABASE_URL=postgresql://username:password@localhost:5432/researchlens
    PORT=3000
    ```
+   *(Note: In local non-production development (`NODE_ENV` unset or `development`), if `DATABASE_URL` is omitted, ResearchLens automatically uses an embedded local PostgreSQL store in `.pgdata/` so `npm start` works immediately without requiring a separate local Postgres daemon. In production (`NODE_ENV=production`), `DATABASE_URL` is strictly required.)*
 
 3. **Run build verification & automated tests**:
    ```bash
@@ -95,11 +98,12 @@ ResearchLens/
 
 | Method | Route | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | Public | Container/load-balancer readiness probe |
+| `GET` | `/api/health` | Public | Container & PostgreSQL readiness probe |
 | `GET` | `/api/config` | Public | Upload limits, key readiness boolean & active session user |
-| `POST` | `/api/auth/register` | Public | Create user account & set `HttpOnly` session cookie |
-| `POST` | `/api/auth/login` | Public | Authenticate user & set `HttpOnly` session cookie |
-| `POST` | `/api/auth/logout` | Public | Destroy session & clear cookie |
+| `GET` | `/api/auth/me` | Public | Active authenticated session user (`null` if signed out) |
+| `POST` | `/api/auth/register` | Public | Create user account in PostgreSQL & set `HttpOnly` cookie |
+| `POST` | `/api/auth/login` | Public | Verify password (`scrypt` + `timingSafeEqual`) & set cookie |
+| `POST` | `/api/auth/logout` | Public | Delete session from PostgreSQL & clear cookie |
 | `GET` | `/analyzer` | Auth Required | Analyzer workspace (`302` redirect to `/signin` if signed out) |
 | `POST` | `/api/jobs` | Auth Required | Upload single PDF (`multipart/form-data`, field `paper`) & start analysis |
 | `GET` | `/api/jobs/:id` | Auth Required | Poll live progress stages, timings, summaries & graph |
@@ -108,8 +112,22 @@ ResearchLens/
 
 ---
 
-## Production Deployment Notes
+## Production Deployment on Render (with Render PostgreSQL)
 
-- **Recommended Hosting**: Deploy as a **single-instance stateful Node.js web service** (e.g., Render Web Service, Railway, Fly.io, DigitalOcean App Platform, or a Linux VM) with Node.js 20.12+. Avoid stateless serverless functions (such as Vercel Functions or AWS Lambda), because asynchronous background jobs (`POST /api/jobs` → `GET /api/jobs/:id`) and active PDF report buffers are held in Node process memory (`3h` TTL).
-- **Persistent User Sessions**: Mount a persistent volume and set `DATA_DIR=/var/data` (or your volume path) so `auth-users.json` and `auth-sessions.json` persist across container redeployments.
-- **HTTPS & Reverse Proxies**: `server.js` enables `trust proxy`, automatically adding the `Secure` attribute to session cookies when served over HTTPS (`X-Forwarded-Proto: https`).
+1. **Create a Render PostgreSQL Database**:
+   - In the Render Dashboard, click **New + → Postgres** (the Free tier works out of the box).
+   - Once created, copy its **Internal Database URL** (if your Render Web Service is in the same region) or **External Database URL**.
+2. **Configure Your Render Web Service**:
+   - **Runtime**: Node (`>= 20.12`)
+   - **Build Command**: `npm install && npm run build` (or `npm ci && npm run build`)
+   - **Start Command**: `npm start`
+   - **Health Check Path**: `/api/health`
+   - **Environment Variables**:
+     - `NODE_ENV` = `production`
+     - `DATABASE_URL` = *(paste your Render Postgres Internal Database URL)*
+     - `GEMINI_API_KEY` = *(paste your Gemini API key)*
+     - `GEMINI_MODEL` = `gemini-3.5-flash-lite` (optional)
+3. **Automatic Schema Creation**:
+   - On startup, `server.js` automatically runs idempotent `CREATE TABLE IF NOT EXISTS` statements (`users` and `user_sessions`) before accepting HTTP traffic, so user accounts and active sessions persist across Render container restarts and redeployments.
+4. **HTTPS & Reverse Proxies**:
+   - `server.js` sets `trust proxy`, automatically appending `; Secure` to `HttpOnly; SameSite=Lax` session cookies behind Render's TLS proxy (`X-Forwarded-Proto: https`).

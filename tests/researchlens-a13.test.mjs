@@ -2,7 +2,9 @@
 // Self-contained: generates valid multi-page research paper PDFs in memory with zero machine-specific paths.
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { getDocumentProxy, extractText } from 'unpdf';
@@ -360,35 +362,99 @@ const mockPort = mockApi.address().port;
 
 const APP_PORT = 3139;
 const BASE = `http://127.0.0.1:${APP_PORT}`;
-const srv = spawn(process.execPath, ['server.js'], {
-  cwd: ROOT,
-  env: {
-    ...process.env,
-    PORT: String(APP_PORT),
-    NODE_ENV: 'production',
-    GEMINI_API_KEY: 'test-mock-key',
-    GEMINI_API_BASE_URL: `http://127.0.0.1:${mockPort}`,
-    BATCH_CONCURRENCY: '1',
-    USE_AI_CACHE: 'false',
-  },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
+const tmpPgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-pg-test-'));
 
-try {
-  for (let i = 0; i < 35; i++) {
+async function startTestServer(extraEnv = {}) {
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(APP_PORT),
+      NODE_ENV: 'production',
+      DATABASE_URL: `pglite://${tmpPgDir}`,
+      ALLOW_PGLITE_TEST: 'true',
+      SHUTDOWN_ON_STDIN_EOF: 'true',
+      GEMINI_API_KEY: 'test-mock-key',
+      GEMINI_API_BASE_URL: `http://127.0.0.1:${mockPort}`,
+      BATCH_CONCURRENCY: '1',
+      USE_AI_CACHE: 'false',
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let logs = '';
+  child.stdout.on('data', (d) => {
+    logs += d.toString('utf8');
+  });
+  child.stderr.on('data', (d) => {
+    logs += d.toString('utf8');
+  });
+
+  for (let i = 0; i < 80; i++) {
+    if (child.exitCode !== null) {
+      throw new Error(`Test server exited prematurely (code ${child.exitCode}):\n${logs}`);
+    }
     try {
       const r = await fetch(`${BASE}/api/health`);
-      if (r.ok) break;
+      if (r.ok) return child;
     } catch {
-      /* wait */
+      /* wait for server & DB schema init */
     }
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 150));
   }
+  throw new Error(`Test server failed to become healthy in time:\n${logs}`);
+}
 
-  // Health endpoint check
+async function stopTestServer(child) {
+  if (!child || child.exitCode !== null) return;
+  try {
+    child.stdin.end();
+    await Promise.race([once(child, 'exit'), new Promise((r) => setTimeout(r, 4000))]);
+  } catch {
+    /* fallback kill */
+  }
+  if (child.exitCode === null) child.kill();
+}
+
+// 4a. Verify production mode fails fast when DATABASE_URL is missing
+{
+  const badSrv = spawn(process.execPath, ['server.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(APP_PORT + 1),
+      NODE_ENV: 'production',
+      DATABASE_URL: '',
+      ALLOW_PGLITE_TEST: 'false',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  badSrv.stderr.on('data', (d) => {
+    stderr += d.toString('utf8');
+  });
+  const [code] = await once(badSrv, 'exit');
+  assert.notEqual(code, 0, 'Production startup without DATABASE_URL must fail fast');
+  assert.match(stderr, /DATABASE_URL/i);
+}
+
+let srv = null;
+
+try {
+  srv = await startTestServer();
+
+  // Health endpoint check (verifies PostgreSQL connectivity)
   const health = await (await fetch(`${BASE}/api/health`)).json();
   assert.equal(health.status, 'ok');
   assert.equal(health.aiConfigured, true);
+  assert.equal(health.database, 'connected');
+
+  // Ensure no public password-reset endpoints exist
+  for (const resetPath of ['/api/auth/reset', '/api/auth/reset-password', '/api/auth/forgot-password']) {
+    const r = await fetch(`${BASE}${resetPath}`, { method: 'POST' });
+    assert.equal(r.status, 404, `Public reset endpoint ${resetPath} must not exist`);
+  }
 
   // Auth protection checks
   const unauthAnalyzer = await fetch(`${BASE}/analyzer`, { redirect: 'manual' });
@@ -405,14 +471,70 @@ try {
   assert.equal(httpsRegRes.status, 201);
   assert.match(httpsRegRes.headers.get('set-cookie') || '', /;\s*Secure/i, 'HTTPS proxy requests must set Secure cookie');
 
-  // Standard HTTP registration for local test client
+  // 1) Registration test
+  const testEmail = `ada_${Date.now()}@research.edu`;
+  const testPassword = 'CorrectHorseBattery9!';
   const regRes = await fetch(`${BASE}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: `local_${Date.now()}@research.edu`, password: 'SecurePassword123!', name: 'Dr. Tester' }),
+    body: JSON.stringify({ email: testEmail, password: testPassword, name: 'Dr. Ada Lovelace' }),
   });
-  assert.equal(regRes.status, 201);
-  const cookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.equal(regRes.status, 201, 'New user registration must return 201');
+  const regBody = await regRes.json();
+  assert.equal(regBody.user.email, testEmail);
+  assert.equal(regBody.user.name, 'Dr. Ada Lovelace');
+  const regCookie = (regRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.match(regCookie, /^rl_session=/);
+
+  const meAfterReg = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: regCookie } })).json();
+  assert.equal(meAfterReg.user?.email, testEmail);
+
+  // 2) Duplicate email registration test (including uppercase normalization)
+  const dupRes = await fetch(`${BASE}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: testEmail.toUpperCase(), password: 'AnotherPassword123!', name: 'Duplicate' }),
+  });
+  assert.equal(dupRes.status, 409, 'Duplicate email registration must return 409');
+
+  // 3) Incorrect password & unknown email login tests
+  const wrongPwRes = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: testEmail, password: 'WrongPassword999!' }),
+  });
+  assert.equal(wrongPwRes.status, 401, 'Incorrect password must return 401');
+
+  const unknownUserRes = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'nonexistent_user@research.edu', password: testPassword }),
+  });
+  assert.equal(unknownUserRes.status, 401, 'Unknown email must return 401');
+
+  // 4) Logout test — invalidates persistent session row in PostgreSQL
+  const logoutRes = await fetch(`${BASE}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Cookie: regCookie },
+  });
+  assert.equal(logoutRes.status, 200);
+
+  const meAfterLogout = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: regCookie } })).json();
+  assert.equal(meAfterLogout.user, null, 'Logged-out session token must no longer authenticate');
+  const jobsAfterLogout = await fetch(`${BASE}/api/jobs`, { method: 'POST', headers: { Cookie: regCookie } });
+  assert.equal(jobsAfterLogout.status, 401, 'Protected API must reject logged-out session cookie');
+
+  // 5) Correct login test
+  const loginRes = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: `  ${testEmail.toUpperCase()}  `, password: testPassword }),
+  });
+  assert.equal(loginRes.status, 200, 'Correct credentials must sign in with 200');
+  const loginBody = await loginRes.json();
+  assert.equal(loginBody.user.email, testEmail);
+  const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.notEqual(cookie, regCookie, 'Login must issue a fresh session token');
 
   // Invalid upload rejected with 400
   const badFd = new FormData();
@@ -479,10 +601,49 @@ try {
   assert.match(reportText, /5\. Relationship Analysis/);
   assert.match(reportText, /6\. Evidence and References/);
 
-  console.log(`4. Production server, health probe, HTTPS cookie, retry & ${totalPages}-page PDF report OK`);
+  console.log(`4. Auth lifecycle, retry & ${totalPages}-page PDF report OK`);
+
+  // 6) True Persistence Across Server Restarts + Session Expiration Test
+  await stopTestServer(srv);
+  srv = await startTestServer({ SESSION_TTL_MS: '180' });
+
+  // Existing session cookie from before server restart must still be valid!
+  const persistedSessionMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: cookie } })).json();
+  assert.equal(persistedSessionMe.user?.email, testEmail, 'Session must persist in PostgreSQL across server restarts');
+
+  const persistedAnalyzer = await fetch(`${BASE}/analyzer`, { headers: { Cookie: cookie }, redirect: 'manual' });
+  assert.equal(persistedAnalyzer.status, 200, 'Authenticated /analyzer route must remain accessible after server restart');
+
+  // Duplicate email check still enforced after restart
+  const dupAfterRestart = await fetch(`${BASE}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: testEmail, password: 'NewPassword123!' }),
+  });
+  assert.equal(dupAfterRestart.status, 409, 'User record must persist in PostgreSQL across server restarts');
+
+  // Login after restart issues short-TTL session (180ms) to verify database session expiration
+  const shortLoginRes = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: testEmail, password: testPassword }),
+  });
+  assert.equal(shortLoginRes.status, 200, 'Login with persisted scrypt credentials must succeed after server restart');
+  const shortCookie = (shortLoginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  await new Promise((r) => setTimeout(r, 260));
+  const expiredMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: shortCookie } })).json();
+  assert.equal(expiredMe.user, null, 'Expired PostgreSQL session must be rejected automatically');
+
+  console.log('5. PostgreSQL cross-restart account & session persistence + session expiration OK');
 } finally {
-  srv.kill();
+  await stopTestServer(srv);
   mockApi.close();
+  try {
+    fs.rmSync(tmpPgDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+  } catch {
+    /* ignore transient Windows temp cleanup lock */
+  }
 }
 
 console.log('\nALL RESEARCHLENS AUTOMATED TESTS PASSED');

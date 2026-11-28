@@ -8,8 +8,9 @@ node_modules/
 .env.local
 !.env.example
 
-# Runtime caches, user accounts, and session stores
+# Runtime caches and local development PostgreSQL data
 .cache/
+.pgdata/
 data/
 
 # Build, coverage & test outputs

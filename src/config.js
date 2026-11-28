@@ -37,6 +37,14 @@ export const config = {
     reloadEnv();
     return (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim().replace(/^['"]|['"]$/g, '');
   },
+  get databaseUrl() {
+    reloadEnv();
+    return (process.env.DATABASE_URL || '').trim().replace(/^['"]|['"]$/g, '');
+  },
+  get databaseSsl() {
+    reloadEnv();
+    return (process.env.DATABASE_SSL || '').trim().toLowerCase();
+  },
   maxPapers: 1,
   maxFileMB: int(process.env.MAX_FILE_MB, 25),
   minPassages: int(process.env.MIN_PASSAGES, 10),
@@ -50,6 +58,7 @@ export const config = {
   cacheDir: process.env.DATA_DIR
     ? path.resolve(ROOT, process.env.DATA_DIR.trim())
     : path.join(ROOT, '.cache'),
+  localPgDir: path.join(ROOT, '.pgdata'),
 };
 
 export const hasGeminiKey = () => Boolean(config.geminiApiKey);

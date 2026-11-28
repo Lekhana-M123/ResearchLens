@@ -18,6 +18,8 @@ if (major < 20 || (major === 20 && minor < 12)) {
 // 2. Verify required static & vendor files exist
 const requiredFiles = [
   'server.js',
+  'src/db.js',
+  'src/auth.js',
   'public/index.html',
   'public/styles.css',
   'public/app.js',

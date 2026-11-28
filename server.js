@@ -5,6 +5,7 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { config, hasGeminiKey } from './src/config.js';
+import { initDatabase, checkDatabaseHealth, closeDatabase, getDatabaseBackendKind } from './src/db.js';
 import { createJob, startJob, getJob, retryFailedStep, serializeJob, dropJob } from './src/jobs.js';
 import {
   registerUser,
@@ -30,16 +31,18 @@ const upload = multer({
 const indexFile = path.join(config.root, 'public', 'index.html');
 
 // Backend-protected Analyzer page route: redirects unauthenticated visitors to /signin
-app.get('/analyzer', (req, res) => {
-  if (!getSessionUser(req)) {
+app.get('/analyzer', async (req, res) => {
+  const user = await getSessionUser(req);
+  if (!user) {
     return res.redirect(302, '/signin?next=/analyzer');
   }
   res.sendFile(indexFile);
 });
 
 // Sign-in page route: redirects already-authenticated users straight to /analyzer
-app.get('/signin', (req, res) => {
-  if (getSessionUser(req)) {
+app.get('/signin', async (req, res) => {
+  const user = await getSessionUser(req);
+  if (user) {
     return res.redirect(302, '/analyzer');
   }
   res.sendFile(indexFile);
@@ -51,28 +54,30 @@ app.get('/vendor/cytoscape.min.js', (_req, res) =>
 );
 
 // Lightweight health endpoint for cloud load balancers & container readiness probes
-app.get('/api/health', (_req, res) => {
-  res.json({
-    status: 'ok',
+app.get('/api/health', async (_req, res) => {
+  const dbOk = await checkDatabaseHealth();
+  res.status(dbOk ? 200 : 503).json({
+    status: dbOk ? 'ok' : 'degraded',
     aiConfigured: hasGeminiKey(),
+    database: dbOk ? 'connected' : 'disconnected',
   });
 });
 
 // Neutral configuration endpoint (does not display underlying model name in UI)
-app.get('/api/config', (req, res) => {
+app.get('/api/config', async (req, res) => {
   res.json({
     aiConfigured: hasGeminiKey(),
     maxPapers: 1,
     maxFileMB: config.maxFileMB,
     minPassages: config.minPassages,
-    user: getSessionUser(req),
+    user: await getSessionUser(req),
   });
 });
 
 // ---- Authentication Endpoints ---------------------------------------------------------------
 
-app.get('/api/auth/me', (req, res) => {
-  res.json({ user: getSessionUser(req) });
+app.get('/api/auth/me', async (req, res) => {
+  res.json({ user: await getSessionUser(req) });
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -96,7 +101,11 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.post('/api/auth/logout', async (req, res) => {
-  await destroySession(req);
+  try {
+    await destroySession(req);
+  } catch (err) {
+    console.error('[auth] Logout session cleanup error:', err.message);
+  }
   clearSessionCookie(res, req);
   res.json({ ok: true });
 });
@@ -169,18 +178,46 @@ app.get('/api/jobs/:id/report.pdf', requireAuthApi, (req, res) => {
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 
-const onReady = () => {
-  const loc = config.isProduction ? `port ${config.port}` : `http://localhost:${config.port}`;
-  console.log(`ResearchLens server listening on ${loc}`);
-  console.log(
-    hasGeminiKey()
-      ? 'Summarization & graph service configured via environment'
-      : 'GEMINI_API_KEY not set — configure environment variables to enable passage summarization and graph extraction.',
-  );
-};
+async function startServer() {
+  try {
+    await initDatabase();
+  } catch (err) {
+    console.error(`Database initialization failed: ${err.message}`);
+    process.exit(1);
+  }
 
-if (config.host) {
-  app.listen(config.port, config.host, onReady);
-} else {
-  app.listen(config.port, onReady);
+  const onReady = () => {
+    const loc = config.isProduction ? `port ${config.port}` : `http://localhost:${config.port}`;
+    const dbMode = getDatabaseBackendKind() === 'pg' ? 'PostgreSQL (DATABASE_URL)' : 'Local embedded PostgreSQL (.pgdata)';
+    console.log(`ResearchLens server listening on ${loc}`);
+    console.log(`Authentication & session store ready via ${dbMode}`);
+    console.log(
+      hasGeminiKey()
+        ? 'Summarization & graph service configured via environment'
+        : 'GEMINI_API_KEY not set — configure environment variables to enable passage summarization and graph extraction.',
+    );
+  };
+
+  const server = config.host
+    ? app.listen(config.port, config.host, onReady)
+    : app.listen(config.port, onReady);
+
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close(async () => {
+      await closeDatabase().catch(() => {});
+      process.exit(0);
+    });
+    server.closeAllConnections?.();
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+  if (process.env.SHUTDOWN_ON_STDIN_EOF === 'true') {
+    process.stdin.resume();
+    process.stdin.once('end', shutdown);
+  }
 }
+
+startServer();

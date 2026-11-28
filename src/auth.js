@@ -1,77 +1,23 @@
-// Secure backend session authentication using Node's built-in scrypt KDF, timingSafeEqual,
-// persistent hashed session tokens, and HttpOnly cookies.
+// Secure PostgreSQL-backed authentication & persistent session management using Node's built-in
+// scrypt KDF, timingSafeEqual, SHA-256 hashed session tokens, and HttpOnly cookies.
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import fsPromises from 'node:fs/promises';
-import path from 'node:path';
 import { promisify } from 'node:util';
-import { config } from './config.js';
+import { dbQuery } from './db.js';
 
 const scryptAsync = promisify(crypto.scrypt);
 
-const USERS_FILE = path.join(config.cacheDir, 'auth-users.json');
-const SESSIONS_FILE = path.join(config.cacheDir, 'auth-sessions.json');
 const SESSION_COOKIE = 'rl_session';
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PRUNE_INTERVAL_MS = 5 * 60 * 1000;
 
-let usersCache = null;
-let sessionsMap = null; // tokenHash -> { email, name, expiresAt }
+let lastPruneAt = 0;
+
+function getSessionTtlMs() {
+  const override = Number(process.env.SESSION_TTL_MS);
+  return Number.isFinite(override) && override > 0 ? override : DEFAULT_SESSION_TTL_MS;
+}
 
 const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
-
-function loadSessionsSync() {
-  if (sessionsMap) return sessionsMap;
-  sessionsMap = new Map();
-  try {
-    const raw = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8'));
-    const now = Date.now();
-    for (const item of Array.isArray(raw) ? raw : []) {
-      if (item?.tokenHash && item?.expiresAt > now) {
-        sessionsMap.set(item.tokenHash, {
-          email: item.email,
-          name: item.name,
-          expiresAt: item.expiresAt,
-        });
-      }
-    }
-  } catch {
-    /* fresh session store */
-  }
-  return sessionsMap;
-}
-
-async function persistSessions() {
-  const store = loadSessionsSync();
-  const now = Date.now();
-  const list = [];
-  for (const [tokenHash, s] of store.entries()) {
-    if (s.expiresAt > now) list.push({ tokenHash, ...s });
-    else store.delete(tokenHash);
-  }
-  try {
-    await fsPromises.mkdir(path.dirname(SESSIONS_FILE), { recursive: true });
-    await fsPromises.writeFile(SESSIONS_FILE, JSON.stringify(list, null, 2));
-  } catch {
-    /* non-fatal */
-  }
-}
-
-async function loadUsers() {
-  if (usersCache) return usersCache;
-  try {
-    const raw = JSON.parse(await fsPromises.readFile(USERS_FILE, 'utf8'));
-    usersCache = Array.isArray(raw) ? raw : [];
-  } catch {
-    usersCache = [];
-  }
-  return usersCache;
-}
-
-async function saveUsers(users) {
-  usersCache = users;
-  await fsPromises.mkdir(path.dirname(USERS_FILE), { recursive: true });
-  await fsPromises.writeFile(USERS_FILE, JSON.stringify(users, null, 2));
-}
 
 async function hashPassword(password, saltHex) {
   const derived = await scryptAsync(password, Buffer.from(saltHex, 'hex'), 64);
@@ -88,8 +34,11 @@ function parseCookies(cookieHeader) {
     const idx = part.indexOf('=');
     if (idx > 0) {
       const k = part.slice(0, idx).trim();
-      const v = decodeURIComponent(part.slice(idx + 1).trim());
-      out[k] = v;
+      try {
+        out[k] = decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        out[k] = part.slice(idx + 1).trim();
+      }
     }
   }
   return out;
@@ -104,7 +53,7 @@ function isSecureRequest(req) {
 }
 
 export function setSessionCookie(res, token, req = null) {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const maxAgeSec = Math.max(1, Math.floor(getSessionTtlMs() / 1000));
   const secureFlag = isSecureRequest(req) ? '; Secure' : '';
   res.setHeader(
     'Set-Cookie',
@@ -117,55 +66,77 @@ export function clearSessionCookie(res, req = null) {
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`);
 }
 
-export function getSessionUser(req) {
-  const store = loadSessionsSync();
-  const cookies = parseCookies(req.headers?.cookie);
+function pruneExpiredSessionsInBackground() {
+  const now = Date.now();
+  if (now - lastPruneAt < PRUNE_INTERVAL_MS) return;
+  lastPruneAt = now;
+  dbQuery('DELETE FROM user_sessions WHERE expires_at <= NOW()').catch(() => {
+    /* non-fatal background cleanup */
+  });
+}
+
+export async function getSessionUser(req) {
+  const cookies = parseCookies(req?.headers?.cookie);
   const token = cookies[SESSION_COOKIE];
   if (!token) return null;
-  const key = hashToken(token);
-  const session = store.get(key);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    store.delete(key);
+
+  const tokenHash = hashToken(token);
+  const result = await dbQuery(
+    `SELECT u.email, u.name
+     FROM user_sessions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()
+     LIMIT 1`,
+    [tokenHash],
+  );
+
+  const row = result.rows?.[0];
+  if (!row) {
+    await dbQuery('DELETE FROM user_sessions WHERE token_hash = $1 AND expires_at <= NOW()', [tokenHash]).catch(() => {});
     return null;
   }
-  return { email: session.email, name: session.name };
+
+  pruneExpiredSessionsInBackground();
+  return { email: row.email, name: row.name };
 }
 
 export async function destroySession(req) {
-  const store = loadSessionsSync();
-  const cookies = parseCookies(req.headers?.cookie);
+  const cookies = parseCookies(req?.headers?.cookie);
   const token = cookies[SESSION_COOKIE];
   if (token) {
-    store.delete(hashToken(token));
-    await persistSessions();
+    await dbQuery('DELETE FROM user_sessions WHERE token_hash = $1', [hashToken(token)]);
   }
 }
 
-export function requireAuthApi(req, res, next) {
-  const user = getSessionUser(req);
-  if (!user) {
-    return res.status(401).json({ error: 'Authentication required. Please sign in to access ResearchLens Analyzer.' });
+export async function requireAuthApi(req, res, next) {
+  try {
+    const user = await getSessionUser(req);
+    if (!user) {
+      return res.status(401).json({ error: 'Authentication required. Please sign in to access ResearchLens Analyzer.' });
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    console.error('[auth] Session lookup failed:', err.message);
+    return res.status(500).json({ error: 'Authentication service temporarily unavailable.' });
   }
-  req.user = user;
-  next();
 }
 
-async function createSessionForUser(user) {
-  const store = loadSessionsSync();
+async function createSessionForUser(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  store.set(hashToken(token), {
-    email: user.email,
-    name: user.name,
-    expiresAt: Date.now() + SESSION_TTL_MS,
-  });
-  await persistSessions();
+  const expiresAt = new Date(Date.now() + getSessionTtlMs()).toISOString();
+  await dbQuery(
+    `INSERT INTO user_sessions (token_hash, user_id, expires_at)
+     VALUES ($1, $2, $3)`,
+    [hashToken(token), userId, expiresAt],
+  );
+  pruneExpiredSessionsInBackground();
   return token;
 }
 
 export async function registerUser({ email, password, name }) {
   const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanName = String(name || '').trim() || cleanEmail.split('@')[0];
+  const cleanName = (String(name || '').trim() || cleanEmail.split('@')[0]).slice(0, 60);
   const rawPassword = String(password || '');
 
   if (!validateEmail(cleanEmail)) {
@@ -178,26 +149,30 @@ export async function registerUser({ email, password, name }) {
     throw Object.assign(new Error('Password must be 128 characters or fewer.'), { status: 400 });
   }
 
-  const users = await loadUsers();
-  if (users.some((u) => u.email === cleanEmail)) {
+  const existing = await dbQuery('SELECT 1 FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
+  if (existing.rows?.length > 0) {
     throw Object.assign(new Error('An account with this email already exists. Please sign in.'), { status: 409 });
   }
 
+  const id = crypto.randomUUID();
   const salt = crypto.randomBytes(16).toString('hex');
   const passwordHash = await hashPassword(rawPassword, salt);
-  const user = {
-    id: crypto.randomUUID(),
-    email: cleanEmail,
-    name: cleanName.slice(0, 60),
-    salt,
-    passwordHash,
-    createdAt: new Date().toISOString(),
-  };
 
-  users.push(user);
-  await saveUsers(users);
-  const token = await createSessionForUser(user);
-  return { user: { email: user.email, name: user.name }, token };
+  try {
+    await dbQuery(
+      `INSERT INTO users (id, email, name, salt, password_hash)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, cleanEmail, cleanName, salt, passwordHash],
+    );
+  } catch (err) {
+    if (err?.code === '23505') {
+      throw Object.assign(new Error('An account with this email already exists. Please sign in.'), { status: 409 });
+    }
+    throw err;
+  }
+
+  const token = await createSessionForUser(id);
+  return { user: { email: cleanEmail, name: cleanName }, token };
 }
 
 export async function authenticateUser({ email, password }) {
@@ -211,20 +186,27 @@ export async function authenticateUser({ email, password }) {
     throw Object.assign(new Error('Please enter your password.'), { status: 400 });
   }
 
-  const users = await loadUsers();
-  const user = users.find((u) => u.email === cleanEmail);
+  const result = await dbQuery(
+    `SELECT id, email, name, salt, password_hash
+     FROM users
+     WHERE email = $1
+     LIMIT 1`,
+    [cleanEmail],
+  );
+
+  const user = result.rows?.[0];
   if (!user) {
     throw Object.assign(new Error('Invalid email or password.'), { status: 401 });
   }
 
   const candidateHash = await hashPassword(rawPassword, user.salt);
-  const expectedBuf = Buffer.from(user.passwordHash, 'hex');
+  const expectedBuf = Buffer.from(user.password_hash, 'hex');
   const actualBuf = Buffer.from(candidateHash, 'hex');
 
   if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
     throw Object.assign(new Error('Invalid email or password.'), { status: 401 });
   }
 
-  const token = await createSessionForUser(user);
+  const token = await createSessionForUser(user.id);
   return { user: { email: user.email, name: user.name }, token };
 }
