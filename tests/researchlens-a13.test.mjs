@@ -197,6 +197,8 @@ function buildSyntheticResearchPdf(title, topicPrefix) {
   assert.ok(indexHtml.includes('id="cy"'), 'Knowledge graph Cytoscape canvas must be present');
   assert.ok(indexHtml.includes('id="passages-grid"'), 'Side-by-side passage & summary grid must be present');
   assert.ok(indexHtml.includes('id="inspector-panel"'), 'Graph evidence inspector must be present');
+  assert.ok(indexHtml.includes('id="section-history"'), 'Previous Analyses / Research History section must be present');
+  assert.ok(indexHtml.includes('id="history-list"'), 'Research History list container must be present');
   console.log('1. Security, relative API URLs, neutral header & UI hygiene check OK');
 }
 
@@ -217,6 +219,8 @@ function buildSyntheticResearchPdf(title, topicPrefix) {
   assert.equal(hardQuota.permanent, true);
 
   assert.equal(hasUntracedMetrics('Achieves 28.4 BLEU.', 'The big model achieves 28.4 BLEU on En-De.'), false);
+  assert.equal(hasUntracedMetrics('Improves by 2.0 BLEU.', 'Improves over baselines by 2 BLEU.'), false);
+  assert.equal(hasUntracedMetrics('Dropout of 0.1 applied.', 'We apply dropout of .1 to each sub-layer.'), false);
   assert.equal(hasUntracedMetrics('Achieves 94.6% accuracy.', 'The big model achieves 28.4 BLEU on En-De.'), true);
   console.log('2. Error classification & numerical metric verification OK');
 }
@@ -556,6 +560,11 @@ try {
 
   if (job.state === 'ai_incomplete') {
     assert.equal(job.metrics.generatedSummaries, 6, 'First batch of 6 summaries must be preserved');
+    const midHist = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: cookie } })).json();
+    assert.equal(midHist.items.length, 1, 'Interrupted analysis must be saved in user history');
+    assert.equal(midHist.items[0].state, 'ai_incomplete');
+    assert.equal(midHist.items[0].generatedSummaries, 6);
+
     failSecondBatchOnce = false;
     const retryRes = await fetch(`${BASE}/api/jobs/${job.id}/retry`, { method: 'POST', headers: { Cookie: cookie } });
     assert.equal(retryRes.status, 202);
@@ -577,6 +586,8 @@ try {
     'passageSelectionMs',
     'summarizationMs',
     'conceptExtractionMs',
+    'knowledgeGraphMs',
+    'reportGenerationMs',
     'graphGenerationMs',
     'totalMs',
   ]) {
@@ -603,16 +614,161 @@ try {
 
   console.log(`4. Auth lifecycle, retry & ${totalPages}-page PDF report OK`);
 
-  // 6) True Persistence Across Server Restarts + Session Expiration Test
+  // 5b) Log out, log back in, verify Research History, reopen without duplicates, and test multi-user isolation
+  await fetch(`${BASE}/api/auth/logout`, { method: 'POST', headers: { Cookie: cookie } });
+  const reloginRes = await fetch(`${BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: testEmail, password: testPassword }),
+  });
+  assert.equal(reloginRes.status, 200, 'Re-login after analysis must succeed');
+  const reloginCookie = (reloginRes.headers.get('set-cookie') || '').split(';')[0];
+
+  const histAfterRelogin = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: reloginCookie } })).json();
+  assert.equal(histAfterRelogin.items.length, 1, 'Completed analysis must appear once in history without duplicates');
+  assert.equal(histAfterRelogin.items[0].id, job.id);
+  assert.equal(histAfterRelogin.items[0].filename, 'paper1.pdf');
+  assert.equal(histAfterRelogin.items[0].state, 'complete');
+  assert.equal(histAfterRelogin.items[0].extractedPassages, job.metrics.extractedPassages);
+  assert.equal(histAfterRelogin.items[0].generatedSummaries, job.metrics.generatedSummaries);
+  assert.equal(histAfterRelogin.items[0].uniqueConcepts, job.graph.nodes.length);
+  assert.equal(histAfterRelogin.items[0].meaningfulRelationships, job.graph.edges.length);
+
+  // Reopen twice (simulating refresh & reopen) and confirm zero duplicate records
+  const reopened1 = await (await fetch(`${BASE}/api/history/${job.id}`, { headers: { Cookie: reloginCookie } })).json();
+  const reopened2 = await (await fetch(`${BASE}/api/history/${job.id}`, { headers: { Cookie: reloginCookie } })).json();
+  assert.equal(reopened1.id, job.id);
+  assert.equal(reopened2.passages.length, job.passages.length);
+  const histAfterReopen = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: reloginCookie } })).json();
+  assert.equal(histAfterReopen.items.length, 1, 'Reopening/refreshing must never create duplicate history entries');
+
+  // Verify original uploaded PDF bytes are durably stored and downloadable
+  const origPaperRes = await fetch(`${BASE}/api/history/${job.id}/paper.pdf`, { headers: { Cookie: reloginCookie } });
+  assert.equal(origPaperRes.status, 200);
+  const downloadedPaperBuf = Buffer.from(await origPaperRes.arrayBuffer());
+  assert.equal(Buffer.compare(downloadedPaperBuf, paper1Buf), 0, 'Stored uploaded PDF must match original bytes exactly');
+
+  // Multi-user isolation check: User B must NEVER see or access User A's papers, analyses, or reports
+  const userBEmail = `grace_${Date.now()}@research.edu`;
+  const userBReg = await fetch(`${BASE}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: userBEmail, password: 'GraceSecurePassword9!', name: 'Dr. Grace Hopper' }),
+  });
+  assert.equal(userBReg.status, 201);
+  const userBCookie = (userBReg.headers.get('set-cookie') || '').split(';')[0];
+
+  const userBHistory = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: userBCookie } })).json();
+  assert.equal(userBHistory.items.length, 0, 'Second user must start with empty research history');
+
+  for (const [method, forbiddenUrl] of [
+    ['GET', `/api/history/${job.id}`],
+    ['GET', `/api/jobs/${job.id}`],
+    ['GET', `/api/jobs/${job.id}/report.pdf`],
+    ['GET', `/api/history/${job.id}/report.pdf`],
+    ['GET', `/api/history/${job.id}/paper.pdf`],
+    ['POST', `/api/jobs/${job.id}/retry`],
+    ['DELETE', `/api/history/${job.id}`],
+  ]) {
+    const crossRes = await fetch(`${BASE}${forbiddenUrl}`, { method, headers: { Cookie: userBCookie } });
+    assert.equal(crossRes.status, 404, `Cross-user ${method} ${forbiddenUrl} must be blocked with 404`);
+  }
+
+  // User B uploads a >64-byte corrupted PDF (safe failed-state handling) + their own valid paper
+  const corruptFd = new FormData();
+  corruptFd.append(
+    'paper',
+    new Blob([Buffer.from('%PDF-1.4\nbroken-xref-and-corrupted-pdf-stream-padding-over-sixty-four-bytes-long\n%%EOF')], {
+      type: 'application/pdf',
+    }),
+    'broken.pdf',
+  );
+  const corruptStart = await fetch(`${BASE}/api/jobs`, { method: 'POST', headers: { Cookie: userBCookie }, body: corruptFd });
+  assert.equal(corruptStart.status, 202);
+  let corruptJob = await corruptStart.json();
+  for (let i = 0; i < 20 && corruptJob.state === 'running'; i++) {
+    await new Promise((r) => setTimeout(r, 80));
+    corruptJob = await (await fetch(`${BASE}/api/jobs/${corruptJob.id}`, { headers: { Cookie: userBCookie } })).json();
+  }
+  assert.equal(corruptJob.state, 'failed', 'Corrupted PDF extraction failure must be recorded safely');
+
+  const userBPaperBuf = buildSyntheticResearchPdf('Parallel Sequence Encoders for Scientific Text', 'Transducer');
+  const userBFd = new FormData();
+  userBFd.append('paper', new Blob([userBPaperBuf], { type: 'application/pdf' }), 'userB_paper.pdf');
+  const userBStart = await fetch(`${BASE}/api/jobs`, { method: 'POST', headers: { Cookie: userBCookie }, body: userBFd });
+  assert.equal(userBStart.status, 202);
+  let userBJob = await userBStart.json();
+  for (let i = 0; i < 60 && userBJob.state === 'running'; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    userBJob = await (await fetch(`${BASE}/api/jobs/${userBJob.id}`, { headers: { Cookie: userBCookie } })).json();
+  }
+  assert.equal(userBJob.state, 'complete');
+
+  const userBHist2 = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: userBCookie } })).json();
+  assert.equal(userBHist2.items.length, 2, 'User B must see their completed and failed analyses');
+  const delCorrupt = await fetch(`${BASE}/api/history/${corruptJob.id}`, { method: 'DELETE', headers: { Cookie: userBCookie } });
+  assert.equal(delCorrupt.status, 200, 'User B can remove their own failed history item');
+
+  const userBHistAfterDel = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: userBCookie } })).json();
+  assert.equal(userBHistAfterDel.items.length, 1);
+  assert.equal(userBHistAfterDel.items[0].filename, 'userB_paper.pdf');
+
+  // User A still sees ONLY their own paper1.pdf
+  const userAHistStillIsolated = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: reloginCookie } })).json();
+  assert.equal(userAHistStillIsolated.items.length, 1);
+  assert.equal(userAHistStillIsolated.items[0].filename, 'paper1.pdf');
+  const userACrossToB = await fetch(`${BASE}/api/history/${userBJob.id}`, { headers: { Cookie: reloginCookie } });
+  assert.equal(userACrossToB.status, 404, 'User A must never access User B paper');
+
+  console.log('5. Logout/re-login research history, PDF durability & strict two-user isolation OK');
+
+  // 6) True Persistence Across Server Restarts (Empty In-Memory Jobs Map!) + Sliding Renewal + Session Expiration
   await stopTestServer(srv);
-  srv = await startTestServer({ SESSION_TTL_MS: '180' });
+  srv = await startTestServer({ SESSION_TTL_MS: '420' });
 
   // Existing session cookie from before server restart must still be valid!
-  const persistedSessionMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: cookie } })).json();
+  const persistedSessionMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: reloginCookie } })).json();
   assert.equal(persistedSessionMe.user?.email, testEmail, 'Session must persist in PostgreSQL across server restarts');
 
-  const persistedAnalyzer = await fetch(`${BASE}/analyzer`, { headers: { Cookie: cookie }, redirect: 'manual' });
+  const persistedAnalyzer = await fetch(`${BASE}/analyzer`, { headers: { Cookie: reloginCookie }, redirect: 'manual' });
   assert.equal(persistedAnalyzer.status, 200, 'Authenticated /analyzer route must remain accessible after server restart');
+
+  // Reopen saved analysis AFTER server restart (proves zero reliance on in-memory jobs Map!)
+  const histAfterRestart = await (await fetch(`${BASE}/api/history`, { headers: { Cookie: reloginCookie } })).json();
+  assert.equal(histAfterRestart.items.length, 1, 'Research history must survive server restart');
+
+  const reopenedAfterRestart = await (
+    await fetch(`${BASE}/api/history/${job.id}`, { headers: { Cookie: reloginCookie } })
+  ).json();
+  assert.equal(reopenedAfterRestart.state, 'complete');
+  assert.equal(reopenedAfterRestart.paper.filename, 'paper1.pdf');
+  assert.equal(reopenedAfterRestart.passages.length, job.passages.length);
+  for (const p of reopenedAfterRestart.passages) {
+    assert.ok(p.page >= 1, 'Reopened passage must preserve exact PDF page number');
+    assert.ok(p.summary && p.summary.length >= 15, 'Reopened passage must preserve individual summary');
+  }
+  assert.equal(reopenedAfterRestart.graph.nodes.length, job.graph.nodes.length);
+  assert.equal(reopenedAfterRestart.graph.edges.length, job.graph.edges.length);
+  for (const edge of reopenedAfterRestart.graph.edges) {
+    assert.ok(Array.isArray(edge.sources) && edge.sources.length > 0, 'Reopened edge must preserve supporting evidence');
+  }
+
+  // Verify `/api/jobs/:id` and `/api/jobs/:id/report.pdf` and `/api/history/:id/paper.pdf` all work after restart!
+  const jobEndpointAfterRestart = await fetch(`${BASE}/api/jobs/${job.id}`, { headers: { Cookie: reloginCookie } });
+  assert.equal(jobEndpointAfterRestart.status, 200);
+
+  const reportAfterRestart = await fetch(`${BASE}/api/jobs/${job.id}/report.pdf`, { headers: { Cookie: reloginCookie } });
+  assert.equal(reportAfterRestart.status, 200);
+  const reportBytesAfterRestart = new Uint8Array(await reportAfterRestart.arrayBuffer());
+  assert.ok(reportBytesAfterRestart.length > 1500, 'Saved PDF report must be downloadable after server restart');
+
+  const paperAfterRestart = await fetch(`${BASE}/api/history/${job.id}/paper.pdf`, { headers: { Cookie: reloginCookie } });
+  assert.equal(paperAfterRestart.status, 200);
+  assert.equal(Buffer.compare(Buffer.from(await paperAfterRestart.arrayBuffer()), paper1Buf), 0);
+
+  // Cross-user isolation still enforced after restart
+  const userBCrossAfterRestart = await fetch(`${BASE}/api/history/${job.id}`, { headers: { Cookie: userBCookie } });
+  assert.equal(userBCrossAfterRestart.status, 404);
 
   // Duplicate email check still enforced after restart
   const dupAfterRestart = await fetch(`${BASE}/api/auth/register`, {
@@ -622,7 +778,7 @@ try {
   });
   assert.equal(dupAfterRestart.status, 409, 'User record must persist in PostgreSQL across server restarts');
 
-  // Login after restart issues short-TTL session (180ms) to verify database session expiration
+  // Login after restart issues 420ms TTL session -> test sliding renewal AND expiration
   const shortLoginRes = await fetch(`${BASE}/api/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -631,11 +787,24 @@ try {
   assert.equal(shortLoginRes.status, 200, 'Login with persisted scrypt credentials must succeed after server restart');
   const shortCookie = (shortLoginRes.headers.get('set-cookie') || '').split(';')[0];
 
+  // Wait 260ms (<50% of 420ms remaining) -> active request triggers sliding renewal
   await new Promise((r) => setTimeout(r, 260));
+  const renewedRes = await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: shortCookie } });
+  const renewedMe = await renewedRes.json();
+  assert.equal(renewedMe.user?.email, testEmail);
+  assert.match(renewedRes.headers.get('set-cookie') || '', /^rl_session=/, 'Sliding session renewal must refresh cookie');
+
+  // Wait another 240ms (500ms total > original 420ms TTL) -> session still valid thanks to renewal!
+  await new Promise((r) => setTimeout(r, 240));
+  const stillAliveMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: shortCookie } })).json();
+  assert.equal(stillAliveMe.user?.email, testEmail, 'Renewed session must remain active past initial TTL');
+
+  // Wait 500ms with zero activity -> session expires cleanly
+  await new Promise((r) => setTimeout(r, 500));
   const expiredMe = await (await fetch(`${BASE}/api/auth/me`, { headers: { Cookie: shortCookie } })).json();
   assert.equal(expiredMe.user, null, 'Expired PostgreSQL session must be rejected automatically');
 
-  console.log('5. PostgreSQL cross-restart account & session persistence + session expiration OK');
+  console.log('6. Server-restart history recovery, sliding session renewal & session expiration OK');
 } finally {
   await stopTestServer(srv);
   mockApi.close();

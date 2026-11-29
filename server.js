@@ -6,7 +6,21 @@ import express from 'express';
 import multer from 'multer';
 import { config, hasGeminiKey } from './src/config.js';
 import { initDatabase, checkDatabaseHealth, closeDatabase, getDatabaseBackendKind } from './src/db.js';
-import { createJob, startJob, getJob, retryFailedStep, serializeJob, dropJob } from './src/jobs.js';
+import {
+  createJob,
+  startJob,
+  getJob,
+  resolveJobForUser,
+  retryFailedStep,
+  serializeJob,
+  dropJob,
+} from './src/jobs.js';
+import {
+  listUserAnalyses,
+  getUserOriginalPaperPdf,
+  deleteUserAnalysis,
+  reportFilenameFor,
+} from './src/history.js';
 import {
   registerUser,
   authenticateUser,
@@ -32,7 +46,7 @@ const indexFile = path.join(config.root, 'public', 'index.html');
 
 // Backend-protected Analyzer page route: redirects unauthenticated visitors to /signin
 app.get('/analyzer', async (req, res) => {
-  const user = await getSessionUser(req);
+  const user = await getSessionUser(req, res);
   if (!user) {
     return res.redirect(302, '/signin?next=/analyzer');
   }
@@ -41,7 +55,7 @@ app.get('/analyzer', async (req, res) => {
 
 // Sign-in page route: redirects already-authenticated users straight to /analyzer
 app.get('/signin', async (req, res) => {
-  const user = await getSessionUser(req);
+  const user = await getSessionUser(req, res);
   if (user) {
     return res.redirect(302, '/analyzer');
   }
@@ -70,14 +84,14 @@ app.get('/api/config', async (req, res) => {
     maxPapers: 1,
     maxFileMB: config.maxFileMB,
     minPassages: config.minPassages,
-    user: await getSessionUser(req),
+    user: await getSessionUser(req, res),
   });
 });
 
 // ---- Authentication Endpoints ---------------------------------------------------------------
 
 app.get('/api/auth/me', async (req, res) => {
-  res.json({ user: await getSessionUser(req) });
+  res.json({ user: await getSessionUser(req, res) });
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -126,7 +140,7 @@ app.post('/api/jobs', requireAuthApi, (req, res) => {
 
     if (!req.file) return res.status(400).json({ error: 'Please select a research paper PDF to analyze.' });
 
-    const job = createJob(req.file, req.user.email);
+    const job = createJob(req.file, req.user);
     if (job.paper.status === 'invalid') {
       const error = job.paper.error;
       dropJob(job.id);
@@ -138,42 +152,123 @@ app.post('/api/jobs', requireAuthApi, (req, res) => {
   });
 });
 
-app.get('/api/jobs/:id', requireAuthApi, (req, res) => {
-  const job = getJob(req.params.id);
-  if (!job || (job.ownerEmail && job.ownerEmail !== req.user.email)) {
-    return res.status(404).json({ error: 'Analysis session expired or not found. Please re-upload your PDF.' });
+app.get('/api/jobs/:id', requireAuthApi, async (req, res) => {
+  try {
+    const job = await resolveJobForUser(req.params.id, req.user);
+    if (!job) {
+      return res.status(404).json({ error: 'Analysis session not found.' });
+    }
+    const sinceRev = req.query.sinceRev !== undefined ? Number(req.query.sinceRev) : NaN;
+    if (Number.isFinite(sinceRev) && job.state === 'running' && job.rev === sinceRev) {
+      return res.json({ id: job.id, state: 'running', rev: job.rev, unchanged: true });
+    }
+    res.json(serializeJob(job));
+  } catch (err) {
+    console.error('[jobs] Failed to load job:', err.message);
+    res.status(500).json({ error: 'Unable to load analysis details.' });
   }
-  res.json(serializeJob(job));
 });
 
-app.post('/api/jobs/:id/retry', requireAuthApi, (req, res) => {
-  const job = getJob(req.params.id);
-  if (!job || (job.ownerEmail && job.ownerEmail !== req.user.email)) {
-    return res.status(404).json({ error: 'Analysis session expired or not found. Please re-upload your PDF.' });
+app.post('/api/jobs/:id/retry', requireAuthApi, async (req, res) => {
+  try {
+    const job = await resolveJobForUser(req.params.id, req.user);
+    if (!job) {
+      return res.status(404).json({ error: 'Analysis session not found.' });
+    }
+    if (!retryFailedStep(job)) {
+      return res.status(409).json({ error: 'Nothing is eligible for retry right now.' });
+    }
+    res.status(202).json(serializeJob(job));
+  } catch (err) {
+    console.error('[jobs] Failed to retry job:', err.message);
+    res.status(500).json({ error: 'Unable to retry analysis right now.' });
   }
-  if (!retryFailedStep(job)) return res.status(409).json({ error: 'Nothing is eligible for retry right now.' });
-  res.status(202).json(serializeJob(job));
 });
 
-app.get('/api/jobs/:id/report.pdf', requireAuthApi, (req, res) => {
-  const job = getJob(req.params.id);
-  if (!job || (job.ownerEmail && job.ownerEmail !== req.user.email)) {
-    return res.status(404).json({ error: 'Analysis session expired or not found.' });
-  }
-  if (job.state !== 'complete' || !job.reportPdfBuffer) {
-    return res.status(409).json({ error: 'PDF report is available once passage summarization and graph generation complete.' });
-  }
+async function serveReportPdf(req, res) {
+  try {
+    const job = await resolveJobForUser(req.params.id, req.user, { includeReportBuffer: true });
+    if (!job) {
+      return res.status(404).json({ error: 'Analysis session not found.' });
+    }
+    if (job.state !== 'complete' || !job.reportPdfBuffer) {
+      return res.status(409).json({
+        error: 'PDF report is available once passage summarization and graph generation complete.',
+      });
+    }
 
-  const baseSlug = String(job.paper.filename || 'paper')
-    .replace(/\.pdf$/i, '')
-    .replace(/[^A-Za-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 60) || 'research-paper';
+    const outName = reportFilenameFor(job.paper.filename);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${outName}"`);
+    res.setHeader('Content-Length', String(job.reportPdfBuffer.length));
+    res.send(job.reportPdfBuffer);
+  } catch (err) {
+    console.error('[report] Failed to serve report PDF:', err.message);
+    res.status(500).json({ error: 'Unable to download PDF report.' });
+  }
+}
 
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${baseSlug}-researchlens-report.pdf"`);
-  res.setHeader('Content-Length', String(job.reportPdfBuffer.length));
-  res.send(job.reportPdfBuffer);
+app.get('/api/jobs/:id/report.pdf', requireAuthApi, serveReportPdf);
+
+// ---- Protected Per-User Research History Endpoints ------------------------------------------
+
+app.get('/api/history', requireAuthApi, async (req, res) => {
+  try {
+    const items = await listUserAnalyses(req.user.id);
+    res.json({ items });
+  } catch (err) {
+    console.error('[history] Failed to list user history:', err.message);
+    res.status(500).json({ error: 'Unable to load your research history.' });
+  }
+});
+
+app.get('/api/history/:id', requireAuthApi, async (req, res) => {
+  try {
+    const job = await resolveJobForUser(req.params.id, req.user);
+    if (!job) {
+      return res.status(404).json({ error: 'Saved analysis not found.' });
+    }
+    res.json(serializeJob(job));
+  } catch (err) {
+    console.error('[history] Failed to open saved analysis:', err.message);
+    res.status(500).json({ error: 'Unable to open saved analysis.' });
+  }
+});
+
+app.get('/api/history/:id/report.pdf', requireAuthApi, serveReportPdf);
+
+app.get('/api/history/:id/paper.pdf', requireAuthApi, async (req, res) => {
+  try {
+    const paperFile = await getUserOriginalPaperPdf(req.params.id, req.user.id);
+    if (!paperFile) {
+      return res.status(404).json({ error: 'Uploaded research paper PDF not found.' });
+    }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${paperFile.filename}"`);
+    res.setHeader('Content-Length', String(paperFile.buffer.length));
+    res.send(paperFile.buffer);
+  } catch (err) {
+    console.error('[history] Failed to serve original PDF:', err.message);
+    res.status(500).json({ error: 'Unable to download original paper PDF.' });
+  }
+});
+
+app.delete('/api/history/:id', requireAuthApi, async (req, res) => {
+  try {
+    const active = getJob(req.params.id);
+    if (active && active.userId === req.user.id && active.state === 'running') {
+      return res.status(409).json({ error: 'Cannot remove an analysis while it is actively running.' });
+    }
+    const deleted = await deleteUserAnalysis(req.params.id, req.user.id);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Saved analysis not found.' });
+    }
+    dropJob(req.params.id);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[history] Failed to delete analysis:', err.message);
+    res.status(500).json({ error: 'Unable to delete saved analysis.' });
+  }
 });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
@@ -190,7 +285,7 @@ async function startServer() {
     const loc = config.isProduction ? `port ${config.port}` : `http://localhost:${config.port}`;
     const dbMode = getDatabaseBackendKind() === 'pg' ? 'PostgreSQL (DATABASE_URL)' : 'Local embedded PostgreSQL (.pgdata)';
     console.log(`ResearchLens server listening on ${loc}`);
-    console.log(`Authentication & session store ready via ${dbMode}`);
+    console.log(`Authentication & research history store ready via ${dbMode}`);
     console.log(
       hasGeminiKey()
         ? 'Summarization & graph service configured via environment'

@@ -9,6 +9,9 @@ const state = {
   config: { aiConfigured: true, maxPapers: 1, maxFileMB: 25, minPassages: 10 },
   selectedItem: null,
   job: null,
+  lastPollRev: 0,
+  pollCount: 0,
+  history: [],
   renderedGraphJobId: null,
   pollTimer: null,
   cy: null,
@@ -59,6 +62,7 @@ const els = {
 
   appHomeBtn: $('app-home-btn'),
   navDownloadBtn: $('nav-download-btn'),
+  historyNavBtn: $('history-nav-btn'),
   newSessionBtn: $('new-session-btn'),
   appUserBadge: $('app-user-badge'),
   appSignoutBtn: $('app-signout-btn'),
@@ -69,6 +73,11 @@ const els = {
   sectionDashboard: $('section-dashboard'),
   sectionGraph: $('section-graph'),
   sectionSummaries: $('section-summaries'),
+  sectionHistory: $('section-history'),
+  refreshHistoryBtn: $('refresh-history-btn'),
+  historyAlert: $('history-alert'),
+  historyEmpty: $('history-empty'),
+  historyList: $('history-list'),
 
   dropzone: $('dropzone'),
   fileInput: $('file-input'),
@@ -91,6 +100,7 @@ const els = {
 
   analyzedPaperTitle: $('analyzed-paper-title'),
   analyzedPaperMeta: $('analyzed-paper-meta'),
+  bannerPaperBtn: $('banner-paper-btn'),
   bannerDownloadBtn: $('banner-download-btn'),
   timingBreakdownRow: $('timing-breakdown-row'),
   passageCountNotice: $('passage-count-notice'),
@@ -186,14 +196,24 @@ function requestAnalyzerAccess() {
 function syncRouteFromLocation(replace = true) {
   const path = window.location.pathname;
   if (path === '/analyzer') {
-    if (state.user) navigateTo('app', '/analyzer', replace);
-    else {
+    if (state.user) {
+      const params = new URLSearchParams(window.location.search);
+      const savedId = params.get('analysis');
+      const targetUrl = savedId ? `/analyzer?analysis=${encodeURIComponent(savedId)}` : '/analyzer';
+      navigateTo('app', targetUrl, replace);
+      loadHistory();
+      if (savedId && state.job?.id !== savedId) {
+        openSavedAnalysis(savedId, { replaceUrl: true });
+      }
+    } else {
       setAuthMode('login');
       navigateTo('auth', '/signin?next=/analyzer', replace);
     }
   } else if (path === '/signin') {
-    if (state.user) navigateTo('app', '/analyzer', replace);
-    else {
+    if (state.user) {
+      navigateTo('app', '/analyzer', replace);
+      loadHistory();
+    } else {
       setAuthMode('login');
       navigateTo('auth', window.location.pathname + window.location.search, replace);
     }
@@ -279,6 +299,7 @@ async function submitAuthForm(ev) {
     setPasswordVisibility(false);
     renderAuthUI();
     navigateTo('app', '/analyzer');
+    await loadHistory();
   } catch (err) {
     showAuthError(`Network error: ${err.message}`);
   } finally {
@@ -318,6 +339,8 @@ async function handleSignOut() {
     /* ignore */
   }
   state.user = null;
+  state.history = [];
+  renderHistoryList();
   resetWorkspaceForNewPaper(false);
   renderAuthUI();
   navigateTo('landing', '/');
@@ -429,6 +452,11 @@ function bindEvents() {
   els.analyzeBtn.addEventListener('click', startNewJob);
   els.newSessionBtn.addEventListener('click', () => resetWorkspaceForNewPaper(true));
   els.retryStepBtn.addEventListener('click', retryCurrentJob);
+  els.historyNavBtn?.addEventListener('click', () => {
+    loadHistory();
+    els.sectionHistory?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  els.refreshHistoryBtn?.addEventListener('click', () => loadHistory());
 
   els.sectionFilterSelect.addEventListener('change', renderPassageCards);
   els.passageSearch.addEventListener('input', renderPassageCards);
@@ -552,10 +580,14 @@ async function startNewJob() {
     }
 
     state.job = data;
+    state.lastPollRev = data.rev || 0;
+    state.pollCount = 0;
+    window.history.replaceState({}, '', `/analyzer?analysis=${encodeURIComponent(data.id)}`);
     els.sectionUpload.hidden = true;
     els.sectionProcessing.hidden = false;
     els.newSessionBtn.hidden = false;
     renderJobState(data);
+    loadHistory();
     if (data.state === 'running') schedulePoll(data.id);
   } catch (err) {
     els.analyzeBtn.disabled = false;
@@ -591,9 +623,12 @@ async function retryCurrentJob() {
 
 function schedulePoll(jobId) {
   clearTimeout(state.pollTimer);
+  const delayMs = state.pollCount < 4 ? 320 : 560;
   state.pollTimer = setTimeout(async () => {
+    state.pollCount += 1;
     try {
-      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const revQuery = state.lastPollRev ? `?sinceRev=${encodeURIComponent(state.lastPollRev)}` : '';
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}${revQuery}`);
       if (res.status === 401) {
         state.user = null;
         renderAuthUI();
@@ -602,10 +637,17 @@ function schedulePoll(jobId) {
       }
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Analysis session expired or not found.');
+      if (data.unchanged) {
+        schedulePoll(jobId);
+        return;
+      }
       state.job = data;
+      state.lastPollRev = data.rev || 0;
       renderJobState(data);
       if (data.state === 'running') {
         schedulePoll(jobId);
+      } else {
+        loadHistory();
       }
     } catch (err) {
       els.pipelineCallout.hidden = false;
@@ -613,7 +655,7 @@ function schedulePoll(jobId) {
       els.calloutTitle.textContent = 'Session or Network Error';
       els.calloutMessage.textContent = err.message;
     }
-  }, 280);
+  }, delayMs);
 }
 
 function resetWorkspaceForNewPaper(refresh = true) {
@@ -635,9 +677,17 @@ function resetWorkspaceForNewPaper(refresh = true) {
   els.sectionSummaries.hidden = true;
   els.navDownloadBtn.hidden = true;
   els.bannerDownloadBtn.hidden = true;
+  if (els.bannerPaperBtn) els.bannerPaperBtn.hidden = true;
   els.newSessionBtn.hidden = true;
   els.sectionUpload.hidden = false;
-  if (refresh) refreshConfig();
+  if (state.view === 'app' && window.location.pathname === '/analyzer' && window.location.search) {
+    window.history.replaceState({}, '', '/analyzer');
+  }
+  renderHistoryList();
+  if (refresh) {
+    refreshConfig();
+    if (state.user) loadHistory();
+  }
 }
 
 function renderJobState(job) {
@@ -686,7 +736,20 @@ function renderJobState(job) {
       els.bannerDownloadBtn.href = job.reportDownloadUrl;
       els.bannerDownloadBtn.hidden = false;
     }
+    if (els.bannerPaperBtn) {
+      if (job.paperDownloadUrl) {
+        els.bannerPaperBtn.href = job.paperDownloadUrl;
+        els.bannerPaperBtn.hidden = false;
+      } else {
+        els.bannerPaperBtn.hidden = true;
+      }
+    }
   }
+
+  if (job.state !== 'complete' && els.bannerPaperBtn) {
+    els.bannerPaperBtn.hidden = true;
+  }
+  renderHistoryList();
 
   if (job.passages?.length > 0 || job.state === 'complete') {
     renderDashboard(job);
@@ -725,14 +788,18 @@ function renderDashboard(job) {
     `${p.filename} · ${formatBytes(p.size)} · ${(p.words || 0).toLocaleString()} words extracted`;
 
   if (job.state === 'complete' && t) {
+    const kgMs = t.knowledgeGraphMs || (t.conceptExtractionMs || 0) + (t.graphValidationMs || 0) || t.conceptExtractionMs;
+    const reportChip = t.reportGenerationMs
+      ? `<span class="timing-chip">PDF Report: <strong>${formatSec(t.reportGenerationMs)}</strong></span>`
+      : `<span class="timing-chip">Graph &amp; Report: <strong>${formatSec(t.graphGenerationMs)}</strong></span>`;
     els.timingBreakdownRow.hidden = false;
     els.timingBreakdownRow.innerHTML = `
       <span class="timing-chip is-total">Total Processing: <strong>${formatSec(t.totalMs)}</strong></span>
       <span class="timing-chip">PDF Extraction: <strong>${formatSec(t.pdfExtractionMs)}</strong></span>
-      <span class="timing-chip">Passage Selection: <strong>${formatSec(t.passageSelectionMs)}</strong></span>
+      <span class="timing-chip">Passage Extraction: <strong>${formatSec(t.passageSelectionMs)}</strong></span>
       <span class="timing-chip">Summarization: <strong>${formatSec(t.summarizationMs)}</strong></span>
-      <span class="timing-chip">Concept &amp; Relation Extraction: <strong>${formatSec(t.conceptExtractionMs)}</strong></span>
-      <span class="timing-chip">Graph &amp; Report Generation: <strong>${formatSec(t.graphGenerationMs)}</strong></span>
+      <span class="timing-chip">Knowledge Graph: <strong>${formatSec(kgMs)}</strong></span>
+      ${reportChip}
     `;
   } else {
     els.timingBreakdownRow.hidden = true;
@@ -1498,6 +1565,215 @@ function renderPassageCards() {
       selectGraphNode(btn.dataset.focusNode);
     });
   });
+}
+
+// ---- Section F: Persistent Per-User Research History ----------------------------------------
+
+function formatTimestamp(isoOrMs) {
+  if (!isoOrMs) return '';
+  const d = new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function showHistoryAlert(msg) {
+  if (!els.historyAlert) return;
+  els.historyAlert.textContent = msg;
+  els.historyAlert.hidden = !msg;
+}
+
+async function loadHistory() {
+  if (!state.user || !els.historyList) {
+    state.history = [];
+    renderHistoryList();
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/history');
+    if (res.status === 401) {
+      state.user = null;
+      state.history = [];
+      renderAuthUI();
+      renderHistoryList();
+      return;
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Could not load research history.');
+    showHistoryAlert('');
+    state.history = Array.isArray(data.items) ? data.items : [];
+    renderHistoryList();
+  } catch (err) {
+    showHistoryAlert(err.message);
+  }
+}
+
+function renderHistoryList() {
+  if (!els.historyList || !els.historyEmpty) return;
+
+  const count = state.history.length;
+  if (els.historyNavBtn) {
+    els.historyNavBtn.textContent = count > 0 ? `Research History (${count})` : 'Research History';
+  }
+
+  if (count === 0) {
+    els.historyEmpty.hidden = false;
+    els.historyList.hidden = true;
+    els.historyList.innerHTML = '';
+    return;
+  }
+
+  els.historyEmpty.hidden = true;
+  els.historyList.hidden = false;
+  const activeId = state.job?.id || '';
+
+  els.historyList.innerHTML = state.history
+    .map((item) => {
+      const isCurrent = item.id === activeId;
+      let statusBadge = `<span class="pill-status pill-ready">Complete</span>`;
+      if (item.state === 'running') {
+        statusBadge = `<span class="pill-status pill-active">In Progress</span>`;
+      } else if (item.state === 'ai_incomplete') {
+        statusBadge = `<span class="pill-status pill-warn">Interrupted · Retryable</span>`;
+      } else if (item.state === 'failed') {
+        statusBadge = `<span class="pill-status pill-err">Failed</span>`;
+      }
+
+      const activeBadge = isCurrent ? `<span class="pill-status pill-active">Currently Viewing</span>` : '';
+      const when = formatTimestamp(item.completedAt || item.createdAt);
+      const metricsParts = [];
+      if (item.pages > 0) metricsParts.push(`${item.pages} pages`);
+      if (item.extractedPassages > 0) metricsParts.push(`${item.extractedPassages} passages`);
+      if (item.generatedSummaries > 0) metricsParts.push(`${item.generatedSummaries} summaries`);
+      if (item.uniqueConcepts > 0) metricsParts.push(`${item.uniqueConcepts} concepts`);
+      if (item.meaningfulRelationships > 0) metricsParts.push(`${item.meaningfulRelationships} relationships`);
+
+      const openLabel =
+        item.state === 'complete'
+          ? isCurrent
+            ? 'Viewing'
+            : 'Open Analysis'
+          : item.state === 'ai_incomplete'
+            ? 'Open & Resume'
+            : 'View Status';
+
+      return `
+        <article class="history-item${isCurrent ? ' is-active' : ''}" data-history-id="${escapeHtml(item.id)}">
+          <div class="history-info">
+            <div class="history-title-row">
+              <span class="history-title">${escapeHtml(item.title || item.filename)}</span>
+              ${statusBadge}
+              ${activeBadge}
+            </div>
+            <div class="history-meta">
+              <span>${escapeHtml(item.filename)} (${formatBytes(item.fileSize)})</span>
+              ${metricsParts.length ? `<span>${escapeHtml(metricsParts.join(' · '))}</span>` : ''}
+              ${when ? `<span>${escapeHtml(when)}</span>` : ''}
+            </div>
+            ${item.error && item.state !== 'complete' ? `<div class="history-error-note">${escapeHtml(item.error)}</div>` : ''}
+          </div>
+          <div class="history-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-open-history="${escapeHtml(item.id)}">
+              ${escapeHtml(openLabel)}
+            </button>
+            ${
+              item.reportDownloadUrl
+                ? `<a href="${escapeHtml(item.reportDownloadUrl)}" class="btn btn-outline btn-sm" download>PDF Report</a>`
+                : ''
+            }
+            ${
+              item.paperDownloadUrl
+                ? `<a href="${escapeHtml(item.paperDownloadUrl)}" class="btn btn-ghost btn-sm" download>Original PDF</a>`
+                : ''
+            }
+            ${
+              item.state !== 'running'
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-history="${escapeHtml(item.id)}" title="Remove from history">Remove</button>`
+                : ''
+            }
+          </div>
+        </article>`;
+    })
+    .join('');
+
+  els.historyList.querySelectorAll('[data-open-history]').forEach((btn) => {
+    btn.addEventListener('click', () => openSavedAnalysis(btn.dataset.openHistory));
+  });
+  els.historyList.querySelectorAll('[data-delete-history]').forEach((btn) => {
+    btn.addEventListener('click', () => deleteHistoryItem(btn.dataset.deleteHistory));
+  });
+}
+
+async function openSavedAnalysis(analysisId, { replaceUrl = false } = {}) {
+  if (!analysisId) return;
+  clearTimeout(state.pollTimer);
+  showHistoryAlert('');
+
+  try {
+    const res = await fetch(`/api/history/${encodeURIComponent(analysisId)}`);
+    if (res.status === 401) {
+      state.user = null;
+      renderAuthUI();
+      requestAnalyzerAccess();
+      return;
+    }
+    const data = await res.json();
+    if (!res.ok) {
+      if (replaceUrl) {
+        window.history.replaceState({}, '', '/analyzer');
+      } else {
+        showHistoryAlert(data.error || 'Saved analysis could not be opened.');
+      }
+      return;
+    }
+
+    state.job = data;
+    state.renderedGraphJobId = null;
+    els.sectionUpload.hidden = true;
+    els.newSessionBtn.hidden = false;
+
+    const targetUrl = `/analyzer?analysis=${encodeURIComponent(data.id)}`;
+    if (replaceUrl) window.history.replaceState({}, '', targetUrl);
+    else window.history.pushState({}, '', targetUrl);
+
+    renderJobState(data);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+
+    if (data.state === 'running') {
+      schedulePoll(data.id);
+    }
+  } catch (err) {
+    showHistoryAlert(`Unable to open saved analysis: ${err.message}`);
+  }
+}
+
+async function deleteHistoryItem(analysisId) {
+  if (!analysisId) return;
+  showHistoryAlert('');
+  try {
+    const res = await fetch(`/api/history/${encodeURIComponent(analysisId)}`, { method: 'DELETE' });
+    if (res.status === 401) {
+      state.user = null;
+      renderAuthUI();
+      requestAnalyzerAccess();
+      return;
+    }
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Unable to remove saved analysis.');
+
+    if (state.job?.id === analysisId) {
+      resetWorkspaceForNewPaper(false);
+    }
+    await loadHistory();
+  } catch (err) {
+    showHistoryAlert(err.message);
+  }
 }
 
 init();

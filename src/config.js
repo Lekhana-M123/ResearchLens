@@ -6,16 +6,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const envMtimes = new Map();
 
 export function reloadEnv() {
   for (const name of ['.env', '.env.txt']) {
     const p = path.join(ROOT, name);
-    if (fs.existsSync(p)) {
-      try {
+    try {
+      const stat = fs.statSync(p);
+      if (envMtimes.get(p) !== stat.mtimeMs) {
+        envMtimes.set(p, stat.mtimeMs);
         process.loadEnvFile(p);
-      } catch {
-        /* ignore malformed lines */
       }
+    } catch {
+      /* file absent or unreadable */
     }
   }
 }
@@ -49,11 +52,19 @@ export const config = {
   maxFileMB: int(process.env.MAX_FILE_MB, 25),
   minPassages: int(process.env.MIN_PASSAGES, 10),
   maxPassages: int(process.env.MAX_PASSAGES, 12),
-  // 6 passages per batch x 2 concurrent workers = 2 fast summary requests + 1 summary-grounded graph request
-  passageBatchSize: int(process.env.PASSAGE_BATCH_SIZE, 6),
-  batchConcurrency: int(process.env.BATCH_CONCURRENCY, 2),
-  requestTimeoutMs: int(process.env.GEMINI_TIMEOUT_MS, 36000),
-  // Disabled by default for new runs so displayed processing durations reflect genuine execution rather than cached 0.2s hits
+  // 6 passages per batch x 2 concurrent workers stays within Free-tier burst limits while parallelizing summaries
+  get passageBatchSize() {
+    return int(process.env.PASSAGE_BATCH_SIZE, 6);
+  },
+  get batchConcurrency() {
+    return int(process.env.BATCH_CONCURRENCY, 2);
+  },
+  get pdfPageConcurrency() {
+    return int(process.env.PDF_PAGE_CONCURRENCY, 6);
+  },
+  get requestTimeoutMs() {
+    return int(process.env.GEMINI_TIMEOUT_MS, 28000);
+  },
   useAiCache: process.env.USE_AI_CACHE === 'true',
   cacheDir: process.env.DATA_DIR
     ? path.resolve(ROOT, process.env.DATA_DIR.trim())

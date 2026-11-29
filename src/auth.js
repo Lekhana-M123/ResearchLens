@@ -1,5 +1,6 @@
 // Secure PostgreSQL-backed authentication & persistent session management using Node's built-in
-// scrypt KDF, timingSafeEqual, SHA-256 hashed session tokens, and HttpOnly cookies.
+// scrypt KDF, timingSafeEqual, consistent Unicode/email normalization, SHA-256 hashed session tokens,
+// sliding session renewal, and HttpOnly cookies.
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { dbQuery } from './db.js';
@@ -17,6 +18,17 @@ function getSessionTtlMs() {
   return Number.isFinite(override) && override > 0 ? override : DEFAULT_SESSION_TTL_MS;
 }
 
+export function normalizeEmail(email) {
+  return String(email || '')
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase();
+}
+
+function normalizePassword(password) {
+  return String(password ?? '').normalize('NFC');
+}
+
 const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
 
 async function hashPassword(password, saltHex) {
@@ -25,7 +37,7 @@ async function hashPassword(password, saltHex) {
 }
 
 function validateEmail(email) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
 }
 
 function parseCookies(cookieHeader) {
@@ -75,14 +87,14 @@ function pruneExpiredSessionsInBackground() {
   });
 }
 
-export async function getSessionUser(req) {
+export async function getSessionUser(req, res = null) {
   const cookies = parseCookies(req?.headers?.cookie);
   const token = cookies[SESSION_COOKIE];
   if (!token) return null;
 
   const tokenHash = hashToken(token);
   const result = await dbQuery(
-    `SELECT u.email, u.name
+    `SELECT u.id, u.email, u.name, s.expires_at
      FROM user_sessions s
      INNER JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = $1 AND s.expires_at > NOW()
@@ -96,8 +108,21 @@ export async function getSessionUser(req) {
     return null;
   }
 
+  // Sliding session renewal when less than half of the TTL remains
+  const ttlMs = getSessionTtlMs();
+  const expiresMs = new Date(row.expires_at).getTime();
+  if (Number.isFinite(expiresMs) && expiresMs - Date.now() < ttlMs / 2) {
+    const renewedExpiresAt = new Date(Date.now() + ttlMs).toISOString();
+    await dbQuery('UPDATE user_sessions SET expires_at = $2 WHERE token_hash = $1', [tokenHash, renewedExpiresAt]).catch(
+      () => {},
+    );
+    if (res && !res.headersSent) {
+      setSessionCookie(res, token, req);
+    }
+  }
+
   pruneExpiredSessionsInBackground();
-  return { email: row.email, name: row.name };
+  return { id: row.id, email: row.email, name: row.name };
 }
 
 export async function destroySession(req) {
@@ -110,7 +135,7 @@ export async function destroySession(req) {
 
 export async function requireAuthApi(req, res, next) {
   try {
-    const user = await getSessionUser(req);
+    const user = await getSessionUser(req, res);
     if (!user) {
       return res.status(401).json({ error: 'Authentication required. Please sign in to access ResearchLens Analyzer.' });
     }
@@ -135,12 +160,18 @@ async function createSessionForUser(userId) {
 }
 
 export async function registerUser({ email, password, name }) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const cleanName = (String(name || '').trim() || cleanEmail.split('@')[0]).slice(0, 60);
-  const rawPassword = String(password || '');
+  const cleanEmail = normalizeEmail(email);
+  const cleanName = (String(name || '').normalize('NFKC').trim() || cleanEmail.split('@')[0]).slice(0, 60);
+  const rawPassword = normalizePassword(password);
 
+  if (!cleanEmail) {
+    throw Object.assign(new Error('Please enter your email address.'), { status: 400 });
+  }
   if (!validateEmail(cleanEmail)) {
     throw Object.assign(new Error('Please enter a valid email address.'), { status: 400 });
+  }
+  if (!rawPassword) {
+    throw Object.assign(new Error('Please enter a password to create your account.'), { status: 400 });
   }
   if (rawPassword.length < 8) {
     throw Object.assign(new Error('Password must be at least 8 characters long.'), { status: 400 });
@@ -149,7 +180,8 @@ export async function registerUser({ email, password, name }) {
     throw Object.assign(new Error('Password must be 128 characters or fewer.'), { status: 400 });
   }
 
-  const existing = await dbQuery('SELECT 1 FROM users WHERE email = $1 LIMIT 1', [cleanEmail]);
+  // Never overwrite or recreate an existing user account
+  const existing = await dbQuery('SELECT 1 FROM users WHERE LOWER(email) = $1 LIMIT 1', [cleanEmail]);
   if (existing.rows?.length > 0) {
     throw Object.assign(new Error('An account with this email already exists. Please sign in.'), { status: 409 });
   }
@@ -172,14 +204,14 @@ export async function registerUser({ email, password, name }) {
   }
 
   const token = await createSessionForUser(id);
-  return { user: { email: cleanEmail, name: cleanName }, token };
+  return { user: { id, email: cleanEmail, name: cleanName }, token };
 }
 
 export async function authenticateUser({ email, password }) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const rawPassword = String(password || '');
+  const cleanEmail = normalizeEmail(email);
+  const rawPassword = normalizePassword(password);
 
-  if (!validateEmail(cleanEmail)) {
+  if (!cleanEmail || !validateEmail(cleanEmail)) {
     throw Object.assign(new Error('Please enter a valid email address.'), { status: 400 });
   }
   if (!rawPassword) {
@@ -189,7 +221,7 @@ export async function authenticateUser({ email, password }) {
   const result = await dbQuery(
     `SELECT id, email, name, salt, password_hash
      FROM users
-     WHERE email = $1
+     WHERE LOWER(email) = $1
      LIMIT 1`,
     [cleanEmail],
   );
@@ -208,5 +240,5 @@ export async function authenticateUser({ email, password }) {
   }
 
   const token = await createSessionForUser(user.id);
-  return { user: { email: user.email, name: user.name }, token };
+  return { user: { id: user.id, email: user.email, name: user.name }, token };
 }

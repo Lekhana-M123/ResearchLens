@@ -1,7 +1,6 @@
-// Single-Paper A13 Pipeline with Accurate 6-Part Timing & Partial Failure Recovery:
-// 1. PDF Extraction -> 2. Passage Selection -> 3. Passage Summarization
-// -> 4. Concept & Relationship Extraction (grounded in passages + summaries)
-// -> 5. Knowledge Graph Validation & PDF Report Generation.
+// Single-Paper A13 Pipeline with High-Speed Parallel Execution, Exact Stage Telemetry & Durable PostgreSQL History:
+// 1. PDF Extraction -> 2. Passage Selection -> 3. Concurrent Individual Passage Summarization
+// -> 4. Summary-Grounded Concept & Relationship Extraction -> 5. Knowledge Graph Validation & PDF Report Generation.
 import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { config } from './config.js';
@@ -10,6 +9,11 @@ import { selectPaperPassages } from './passages.js';
 import { summarizePassageBatch, extractPaperGraphWithGemini } from './gemini.js';
 import { buildValidatedPaperGraph, runFinalValidation } from './graph.js';
 import { buildA13ReportPdfBuffer } from './pdf-report.js';
+import {
+  createPersistedAnalysis,
+  syncAnalysisToDatabase,
+  loadUserJobFromDatabase,
+} from './history.js';
 
 const JOB_TTL_MS = 3 * 60 * 60 * 1000;
 const jobs = new Map();
@@ -24,7 +28,39 @@ function makeStages() {
   };
 }
 
-export function createJob(file, ownerEmail = '') {
+function bumpRev(job) {
+  job.rev = (job.rev || 1) + 1;
+}
+
+/**
+ * Serializes PostgreSQL progress checkpoints per job so mid-pipeline checkpoints never block Gemini API calls,
+ * while terminal states (`complete`, `ai_incomplete`, `failed`) await the queue for guaranteed durability.
+ */
+function enqueueDbSync(job, opts = {}) {
+  const next = (job._dbChain || Promise.resolve())
+    .catch(() => {})
+    .then(() => syncAnalysisToDatabase(job, opts));
+  job._dbChain = next.catch((err) => {
+    console.error('[job] DB checkpoint error:', err.message);
+  });
+  return next;
+}
+
+function logJobTimings(job, finalState) {
+  const t = job.timings;
+  const kgMs = (t.conceptExtractionMs || 0) + (t.graphValidationMs || 0);
+  console.log(
+    `[perf] job=${job.id} file="${job.paper.filename}" state=${finalState} ` +
+      `pdfExtractionMs=${t.pdfExtractionMs || 0} ` +
+      `passageExtractionMs=${t.passageSelectionMs || 0} ` +
+      `summarizationMs=${t.summarizationMs || 0} ` +
+      `knowledgeGraphMs=${kgMs} ` +
+      `reportGenerationMs=${t.reportGenerationMs || 0} ` +
+      `totalMs=${t.totalMs || 0}`,
+  );
+}
+
+export function createJob(file, user = null) {
   const paper = {
     filename: file.originalname,
     size: file.size,
@@ -35,6 +71,7 @@ export function createJob(file, ownerEmail = '') {
     readablePages: 0,
     unreadablePages: [],
     words: 0,
+    hasPaperPdf: false,
   };
 
   if (!/\.pdf$/i.test(file.originalname) && file.mimetype !== 'application/pdf') {
@@ -44,12 +81,17 @@ export function createJob(file, ownerEmail = '') {
   } else {
     paper.hash = sha256(file.buffer);
     paper.buffer = file.buffer;
+    paper.hasPaperPdf = true;
   }
 
   const job = {
     id: crypto.randomUUID(),
-    ownerEmail,
+    paperId: crypto.randomUUID(),
+    userId: user?.id || '',
+    ownerEmail: user?.email || '',
+    rev: 1,
     createdAt: Date.now(),
+    completedAt: null,
     state: 'running', // running | ai_incomplete | complete | failed
     permanentError: false,
     error: '',
@@ -59,6 +101,9 @@ export function createJob(file, ownerEmail = '') {
       passageSelectionMs: 0,
       summarizationMs: 0,
       conceptExtractionMs: 0,
+      graphValidationMs: 0,
+      knowledgeGraphMs: 0,
+      reportGenerationMs: 0,
       graphGenerationMs: 0,
       totalMs: 0,
     },
@@ -68,7 +113,9 @@ export function createJob(file, ownerEmail = '') {
     fewerThanTenNote: '',
     rawGraph: null,
     graph: null,
+    hasReportPdf: false,
     reportPdfBuffer: null,
+    _dbChain: Promise.resolve(),
   };
 
   jobs.set(job.id, job);
@@ -78,14 +125,41 @@ export function createJob(file, ownerEmail = '') {
 export const getJob = (id) => jobs.get(id);
 export const dropJob = (id) => jobs.delete(id);
 
+/**
+ * Resolves an analysis job strictly owned by `user` from active memory or durable PostgreSQL storage.
+ */
+export async function resolveJobForUser(id, user, { includeReportBuffer = false } = {}) {
+  if (!id || !user?.id) return null;
+
+  const memJob = jobs.get(id);
+  if (memJob) {
+    if (memJob.userId && memJob.userId !== user.id) return null;
+    if (!memJob.userId && memJob.ownerEmail && memJob.ownerEmail !== user.email) return null;
+
+    if (includeReportBuffer && memJob.state === 'complete' && !memJob.reportPdfBuffer) {
+      const dbJob = await loadUserJobFromDatabase(id, user.id, { includeReportBuffer: true });
+      if (dbJob?.reportPdfBuffer) {
+        memJob.reportPdfBuffer = dbJob.reportPdfBuffer;
+      }
+    }
+    return memJob;
+  }
+
+  return loadUserJobFromDatabase(id, user.id, { includeReportBuffer });
+}
+
 export function startJob(job) {
   job.state = 'running';
   job.permanentError = false;
   job.error = '';
-  runPipeline(job, { resumeFromAi: false }).catch((err) => {
+  bumpRev(job);
+  runPipeline(job, { resumeFromAi: false }).catch(async (err) => {
     console.error('[job] unexpected failure:', err);
-    job.state = 'failed';
     job.error = `Unexpected processing error: ${err.message}`;
+    await enqueueDbSync(job, { stateOverride: 'failed' }).catch(() => {});
+    job.state = 'failed';
+    bumpRev(job);
+    logJobTimings(job, 'failed');
   });
 }
 
@@ -95,13 +169,18 @@ export function startJob(job) {
  */
 export function retryFailedStep(job) {
   if (job.state === 'running' || !job.passages.length) return false;
+  jobs.set(job.id, job);
   job.state = 'running';
   job.permanentError = false;
   job.error = '';
-  runPipeline(job, { resumeFromAi: true }).catch((err) => {
+  bumpRev(job);
+  runPipeline(job, { resumeFromAi: true }).catch(async (err) => {
     console.error('[job] retry failure:', err);
-    job.state = 'failed';
     job.error = `Unexpected error during retry: ${err.message}`;
+    await enqueueDbSync(job, { stateOverride: 'failed' }).catch(() => {});
+    job.state = 'failed';
+    bumpRev(job);
+    logJobTimings(job, 'failed');
   });
   return true;
 }
@@ -113,15 +192,24 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
   const runStart = performance.now();
   const allowCache = Boolean(config.useAiCache);
 
-  // ---- STAGE 1: PDF EXTRACTION (measured accurately) ----------------------------------------
+  // ---- STAGE 1: CONCURRENT DB RECORD CREATION & PDF EXTRACTION -------------------------------
   if (!resumeFromAi) {
-    const tExtStart = performance.now();
+    const rawPdfBuffer = p.buffer;
+    delete p.buffer; // Release duplicate reference immediately once passed to extraction & DB persist
+
     job.stages.extraction = { status: 'active', detail: `Extracting "${p.filename}"…` };
     p.status = 'extracting';
-    await tick();
+    bumpRev(job);
 
+    // Kick off initial PostgreSQL paper+analysis insert concurrently with PDF text extraction
+    const initPersistPromise = createPersistedAnalysis(job, rawPdfBuffer).catch((persistErr) => {
+      console.error('[job] initial DB persistence error:', persistErr.message);
+    });
+    job._dbChain = initPersistPromise;
+
+    const tExtStart = performance.now();
     try {
-      const res = await extractPdf(p.buffer, p.hash, p.filename);
+      const res = await extractPdf(rawPdfBuffer, p.hash, p.filename);
       Object.assign(p, {
         status: 'extracted',
         pages: res.pages,
@@ -134,15 +222,16 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
     } catch (err) {
       const msg = err instanceof ExtractionError ? err.message : `Extraction failed: ${err.message}`;
       Object.assign(p, { status: 'extract_failed', error: msg });
-      job.timings.pdfExtractionMs += Math.round(performance.now() - tExtStart);
-      job.timings.totalMs += Math.round(performance.now() - runStart);
+      job.timings.pdfExtractionMs += Math.max(1, Math.round(performance.now() - tExtStart));
+      job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
       job.stages.extraction = { status: 'failed', detail: msg };
-      job.state = 'failed';
       job.permanentError = true;
       job.error = msg;
+      await enqueueDbSync(job, { stateOverride: 'failed' }).catch(() => {});
+      job.state = 'failed';
+      bumpRev(job);
+      logJobTimings(job, 'failed');
       return;
-    } finally {
-      delete p.buffer;
     }
 
     job.timings.pdfExtractionMs += Math.max(1, Math.round(performance.now() - tExtStart));
@@ -150,10 +239,12 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
       status: 'completed',
       detail: `${p.pages}/${p.pages} pages (${p.words.toLocaleString()} words)`,
     };
+    bumpRev(job);
 
-    // ---- STAGE 2: PASSAGE SELECTION (measured accurately) -----------------------------------
+    // ---- STAGE 2: PASSAGE SELECTION ---------------------------------------------------------
     const tSelStart = performance.now();
     job.stages.passages = { status: 'active', detail: 'Selecting meaningful research passages…' };
+    bumpRev(job);
     await tick();
 
     const { selected, totalAvailable } = selectPaperPassages(p, {
@@ -168,11 +259,14 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
 
     if (!job.passages.length) {
       const msg = 'No multi-sentence research passages could be reliably extracted from this PDF.';
-      job.timings.totalMs += Math.round(performance.now() - runStart);
+      job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
       job.stages.passages = { status: 'failed', detail: msg };
-      job.state = 'failed';
       job.permanentError = true;
       job.error = msg;
+      await enqueueDbSync(job, { stateOverride: 'failed' }).catch(() => {});
+      job.state = 'failed';
+      bumpRev(job);
+      logJobTimings(job, 'failed');
       return;
     }
 
@@ -191,9 +285,15 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
         detail: `${job.passages.length} passages selected from ${totalAvailable} paragraphs`,
       };
     }
+    bumpRev(job);
+
+    // Non-blocking checkpoint: starts Stage 3 Gemini requests immediately without waiting on DB I/O
+    enqueueDbSync(job);
+  } else {
+    enqueueDbSync(job, { stateOverride: 'running' });
   }
 
-  // ---- STAGE 3: INDIVIDUAL PASSAGE SUMMARIZATION --------------------------------------------
+  // ---- STAGE 3: CONCURRENT INDIVIDUAL PASSAGE SUMMARIZATION ----------------------------------
   const totalPassages = job.passages.length;
   const unsummarized = job.passages.filter((item) => !item.ai?.summary);
   const batchSize = Math.max(1, config.passageBatchSize);
@@ -209,12 +309,12 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
       pending,
       detail: `${completed}/${totalPassages} summaries${pending ? ` · ${pending} pending` : ''}`,
     };
+    bumpRev(job);
   };
 
   if (unsummarized.length > 0) {
     const tSumStart = performance.now();
     refreshSummaryCounts('active');
-    await tick();
 
     const batches = [];
     for (let i = 0; i < unsummarized.length; i += batchSize) {
@@ -261,23 +361,28 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
       };
       job.stages.concepts = { status: 'pending', detail: 'Waiting for all passage summaries' };
       job.stages.graph = { status: 'pending', detail: 'Waiting for concepts & relationships' };
-      job.timings.totalMs += Math.round(performance.now() - runStart);
-      job.state = 'ai_incomplete';
+      job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
       job.permanentError = Boolean(summaryError?.permanent);
       job.error = summaryError?.message || 'Some passage summaries did not complete.';
+      await enqueueDbSync(job, { stateOverride: 'ai_incomplete' }).catch(() => {});
+      job.state = 'ai_incomplete';
+      bumpRev(job);
+      logJobTimings(job, 'ai_incomplete');
       return;
     }
   }
   refreshSummaryCounts('completed');
+  // Non-blocking checkpoint so Stage 4 Gemini graph call starts immediately
+  enqueueDbSync(job);
 
-  // ---- STAGE 4: CONCEPT & RELATIONSHIP EXTRACTION (uses completed summaries + evidence) -----
+  // ---- STAGE 4: SUMMARY-GROUNDED CONCEPT & RELATIONSHIP EXTRACTION ---------------------------
   if (!job.rawGraph) {
     const tConStart = performance.now();
     job.stages.concepts = {
       status: 'active',
       detail: 'Extracting concepts & relationships from summaries…',
     };
-    await tick();
+    bumpRev(job);
 
     try {
       job.rawGraph = await extractPaperGraphWithGemini(job.passages, p.title || p.filename, { allowCache });
@@ -286,14 +391,19 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
         status: 'completed',
         detail: `${job.rawGraph.concepts.length} candidate concepts & ${job.rawGraph.relationships.length} links`,
       };
+      bumpRev(job);
     } catch (err) {
       job.timings.conceptExtractionMs += Math.round(performance.now() - tConStart);
-      job.timings.totalMs += Math.round(performance.now() - runStart);
+      job.timings.knowledgeGraphMs = job.timings.conceptExtractionMs;
+      job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
       job.stages.concepts = { status: 'failed', detail: 'Concept extraction incomplete' };
       job.stages.graph = { status: 'pending', detail: 'Waiting for concept extraction' };
-      job.state = 'ai_incomplete';
       job.permanentError = Boolean(err.permanent);
       job.error = err.message;
+      await enqueueDbSync(job, { stateOverride: 'ai_incomplete' }).catch(() => {});
+      job.state = 'ai_incomplete';
+      bumpRev(job);
+      logJobTimings(job, 'ai_incomplete');
       return;
     }
   } else {
@@ -301,31 +411,40 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
       status: 'completed',
       detail: `${job.rawGraph.concepts.length} candidate concepts & ${job.rawGraph.relationships.length} links`,
     };
+    bumpRev(job);
   }
 
-  // ---- STAGE 5: KNOWLEDGE GRAPH GENERATION, VALIDATION & PDF REPORT -------------------------
-  const tGraphStart = performance.now();
+  // ---- STAGE 5: KNOWLEDGE GRAPH SIMPLIFICATION, PDF REPORT & POSTGRESQL COMMIT ---------------
   job.stages.graph = { status: 'active', detail: 'Simplifying graph, verifying evidence & building PDF…' };
+  bumpRev(job);
   await tick();
 
+  const tGraphValStart = performance.now();
   try {
     const validatedGraph = buildValidatedPaperGraph(job.passages, job.rawGraph);
     runFinalValidation(job.passages, validatedGraph);
     job.graph = validatedGraph;
+    const graphValMs = Math.max(1, Math.round(performance.now() - tGraphValStart));
+    job.timings.graphValidationMs += graphValMs;
+    job.timings.knowledgeGraphMs = job.timings.conceptExtractionMs + job.timings.graphValidationMs;
 
-    const prelimGraphMs = Math.max(1, Math.round(performance.now() - tGraphStart));
+    const tReportStart = performance.now();
+    const prelimTotalMs =
+      job.timings.pdfExtractionMs +
+      job.timings.passageSelectionMs +
+      job.timings.summarizationMs +
+      job.timings.conceptExtractionMs +
+      job.timings.graphValidationMs;
+
     const reportTimings = {
       pdfExtractionMs: job.timings.pdfExtractionMs,
       passageSelectionMs: job.timings.passageSelectionMs,
       summarizationMs: job.timings.summarizationMs,
       conceptExtractionMs: job.timings.conceptExtractionMs,
-      graphGenerationMs: prelimGraphMs,
-      totalMs:
-        job.timings.pdfExtractionMs +
-        job.timings.passageSelectionMs +
-        job.timings.summarizationMs +
-        job.timings.conceptExtractionMs +
-        prelimGraphMs,
+      graphValidationMs: job.timings.graphValidationMs,
+      knowledgeGraphMs: job.timings.knowledgeGraphMs,
+      graphGenerationMs: job.timings.graphValidationMs,
+      totalMs: prelimTotalMs,
     };
 
     job.reportPdfBuffer = buildA13ReportPdfBuffer({
@@ -334,32 +453,46 @@ async function runPipeline(job, { resumeFromAi = false } = {}) {
       passages: job.passages,
       graph: validatedGraph,
     });
+    job.hasReportPdf = true;
 
-    job.timings.graphGenerationMs += Math.max(1, Math.round(performance.now() - tGraphStart));
-    job.timings.totalMs += Math.round(performance.now() - runStart);
+    const reportMs = Math.max(1, Math.round(performance.now() - tReportStart));
+    job.timings.reportGenerationMs += reportMs;
+    job.timings.graphGenerationMs = job.timings.graphValidationMs + job.timings.reportGenerationMs;
+    job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
 
     job.stages.graph = {
       status: 'completed',
       detail: `${validatedGraph.stats.nodes} concepts · ${validatedGraph.stats.edges} relationships`,
     };
-    job.state = 'complete';
     job.error = '';
+    job.completedAt = new Date().toISOString();
+
+    // Commit completed passages, summaries, graph, evidence, and PDF report to PostgreSQL BEFORE marking job complete
+    await enqueueDbSync(job, { stateOverride: 'complete' });
+    job.state = 'complete';
+    bumpRev(job);
+    logJobTimings(job, 'complete');
   } catch (err) {
     job.rawGraph = null;
     job.graph = null;
     job.reportPdfBuffer = null;
-    job.timings.graphGenerationMs += Math.round(performance.now() - tGraphStart);
-    job.timings.totalMs += Math.round(performance.now() - runStart);
+    job.hasReportPdf = false;
+    job.timings.graphGenerationMs = Math.max(1, Math.round(performance.now() - tGraphValStart));
+    job.timings.totalMs += Math.max(1, Math.round(performance.now() - runStart));
     job.stages.graph = { status: 'failed', detail: err.message };
-    job.state = 'ai_incomplete';
     job.permanentError = false;
     job.error = err.message;
+    await enqueueDbSync(job, { stateOverride: 'ai_incomplete' }).catch(() => {});
+    job.state = 'ai_incomplete';
+    bumpRev(job);
+    logJobTimings(job, 'ai_incomplete');
   }
 }
 
 export function serializeJob(job) {
   const p = job.paper;
-  const isComplete = job.state === 'complete' && Boolean(job.graph) && Boolean(job.reportPdfBuffer);
+  const hasReport = Boolean(job.reportPdfBuffer || job.hasReportPdf);
+  const isComplete = job.state === 'complete' && Boolean(job.graph) && hasReport;
   const summarizedCount = job.passages.filter((item) => Boolean(item.ai?.summary)).length;
   const expectedPassages = job.passages.length || config.minPassages;
   const totalUnits = 1 + 1 + expectedPassages + 2 + 1;
@@ -374,6 +507,9 @@ export function serializeJob(job) {
 
   return {
     id: job.id,
+    rev: job.rev || 1,
+    createdAt: job.createdAt,
+    completedAt: job.completedAt || null,
     state: job.state,
     permanentError: job.permanentError,
     error: job.error,
@@ -404,6 +540,7 @@ export function serializeJob(job) {
       title: p.title,
       pages: p.pages,
       words: p.words,
+      hasPaperPdf: Boolean(p.hasPaperPdf),
     },
     passages: job.passages.map((item) => ({
       id: item.id,
@@ -417,6 +554,7 @@ export function serializeJob(job) {
     })),
     graph: isComplete ? job.graph : null,
     reportDownloadUrl: isComplete ? `/api/jobs/${encodeURIComponent(job.id)}/report.pdf` : null,
+    paperDownloadUrl: p.hasPaperPdf ? `/api/history/${encodeURIComponent(job.id)}/paper.pdf` : null,
   };
 }
 

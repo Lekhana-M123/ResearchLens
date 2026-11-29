@@ -20,6 +20,7 @@ const requiredFiles = [
   'server.js',
   'src/db.js',
   'src/auth.js',
+  'src/history.js',
   'public/index.html',
   'public/styles.css',
   'public/app.js',

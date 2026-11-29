@@ -1,14 +1,15 @@
 // Server-side summarization & knowledge-graph concept extraction for ResearchLens (A13).
 // - Summarizes 10+ extracted passages individually in controlled concurrent batches without resending the full PDF.
 // - Extracts the simplified research knowledge graph directly from the extracted passages + their generated summaries.
+// - Deduplicates identical in-flight API requests and handles 429/timeout/5xx transient errors with exponential backoff.
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { config } from './config.js';
 import { cacheGet, cacheSet } from './cache.js';
 import { squash, truncate } from './text-utils.js';
 
-const SUMMARY_SCHEMA_VERSION = 'v7-a13-summary';
-const GRAPH_SCHEMA_VERSION = 'v7-a13-graph';
+const SUMMARY_SCHEMA_VERSION = 'v8-a13-summary';
+const GRAPH_SCHEMA_VERSION = 'v8-a13-graph';
 
 export const NODE_CATEGORIES = [
   'domain',
@@ -36,6 +37,9 @@ export const RELATION_TYPES = [
 let cachedClient = null;
 let cachedSig = '';
 
+// Coalesces identical concurrent or retried Gemini requests so duplicate payloads never hit the API twice
+const inFlightRequests = new Map();
+
 function getClient() {
   const key = config.geminiApiKey;
   if (!key) {
@@ -53,7 +57,12 @@ function getClient() {
     cachedSig = sig;
     cachedClient = new GoogleGenAI({
       apiKey: key,
-      httpOptions: { timeout, ...(baseUrl ? { baseUrl } : {}) },
+      httpOptions: {
+        timeout,
+        // Disable SDK's hidden 5x internal p-retry so executeValidatedJson's Retry-After & hard-quota logic controls retries cleanly
+        retryOptions: { attempts: 1 },
+        ...(baseUrl ? { baseUrl } : {}),
+      },
     });
   }
   return cachedClient;
@@ -167,7 +176,7 @@ function parseRetryAfterMs(err, rawMsg) {
   return 0;
 }
 
-async function generateValidatedJson(prompt, schema, systemInstruction) {
+async function executeValidatedJson(prompt, schema, systemInstruction) {
   const ai = getClient();
   const model = config.geminiModel;
 
@@ -206,7 +215,7 @@ async function generateValidatedJson(prompt, schema, systemInstruction) {
         finalErr.permanent = info.permanent;
         throw finalErr;
       }
-      const expDelay = 1000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+      const expDelay = 900 * Math.pow(2, attempt) + Math.floor(Math.random() * 350);
       const waitMs = Math.max(info.retryAfterMs, expDelay);
       await new Promise((r) => setTimeout(r, waitMs));
     }
@@ -215,21 +224,52 @@ async function generateValidatedJson(prompt, schema, systemInstruction) {
   throw new Error(lastInfo?.userMessage || 'API request failed.');
 }
 
+async function generateValidatedJson(prompt, schema, systemInstruction) {
+  const reqHash = crypto
+    .createHash('sha256')
+    .update(`${config.geminiModel}|${systemInstruction}|${prompt}`)
+    .digest('hex');
+
+  if (inFlightRequests.has(reqHash)) {
+    return inFlightRequests.get(reqHash);
+  }
+
+  const pending = executeValidatedJson(prompt, schema, systemInstruction).finally(() => {
+    inFlightRequests.delete(reqHash);
+  });
+  inFlightRequests.set(reqHash, pending);
+  return pending;
+}
+
 const clean = (s, max) =>
   truncate(String(s ?? '').replace(/[\u0000-\u001F]/g, ' ').replace(/\s+/g, ' ').trim(), max);
 
 /**
- * Verifies that `candidate` does not introduce decimal or percentage metrics absent from `sourceText`.
+ * Verifies that `candidate` does not introduce decimal or percentage metrics absent from `sourceText`,
+ * while recognizing equivalent canonical numeric notations (e.g. "2" vs "2.0", ".1" vs "0.1").
  */
 export function hasUntracedMetrics(candidate, sourceText) {
-  const normalizeNum = (n) => n.replace(/,/g, '').replace(/%$/, '');
+  const cleanTok = (n) => n.replace(/,/g, '').replace(/%$/, '');
   const src = String(sourceText || '');
-  const sourceNums = new Set((src.match(/(?<!\d)\d[\d,]*(?:\.\d+)?(?!\d)/g) || []).map(normalizeNum));
+  const sourceNums = new Set();
+
+  const rawMatches = src.match(/(?<!\d)(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?!\d)/g) || [];
+  for (const raw of rawMatches) {
+    const cleaned = cleanTok(raw);
+    sourceNums.add(cleaned);
+    const numVal = Number(cleaned);
+    if (Number.isFinite(numVal)) {
+      sourceNums.add(String(numVal));
+    }
+  }
 
   const metricTokens = String(candidate || '').match(/(?<!\d)\d+(?:\.\d+)?%|(?<!\d)\d+\.\d+(?!\d)/g) || [];
   for (const tok of metricTokens) {
-    const norm = normalizeNum(tok);
-    if (!sourceNums.has(norm)) return true;
+    const cleaned = cleanTok(tok);
+    const numVal = Number(cleaned);
+    if (!sourceNums.has(cleaned) && !(Number.isFinite(numVal) && sourceNums.has(String(numVal)))) {
+      return true;
+    }
   }
   return false;
 }
@@ -249,11 +289,11 @@ const PASSAGE_SUMMARY_SCHEMA = {
           passage_id: { type: 'string' },
           focus_aspect: {
             type: 'string',
-            description: 'Specific 2-4 word label describing this passage’s distinct focus (e.g., "Residual Block Formulation", "ImageNet Top-5 Results").',
+            description: 'Specific 2-4 word label for this passage’s focus (e.g., "Scaled Dot-Product Attention", "WMT BLEU Results").',
           },
           summary: {
             type: 'string',
-            description: 'Concise 1-2 sentence factual summary (22-52 words) grounded strictly in this passage.',
+            description: 'Concise 1-2 sentence factual summary (22-50 words) grounded strictly in this passage.',
           },
         },
         required: ['passage_id', 'focus_aspect', 'summary'],
@@ -263,12 +303,11 @@ const PASSAGE_SUMMARY_SCHEMA = {
   required: ['items'],
 };
 
-const PASSAGE_SUMMARY_SYSTEM = `Generate a distinct, concise 1-2 sentence academic summary for each individual research paper passage.
-Strict rules:
-- Summarize ONLY the facts, methods, datasets, metrics, or findings explicitly stated in that specific passage.
-- Preserve exact technical terminology, model/algorithm names, dataset splits, and numerical values in their original notation.
-- Make each passage summary specific to its own content — never produce generic or repetitive summaries across different passages, and never use meta-openers like "This passage discusses..." or "The authors state...".
-- Never invent information absent from the passage. Write math in plain readable text without LaTeX backslash commands.`;
+const PASSAGE_SUMMARY_SYSTEM = `Write a distinct, concise 1-2 sentence academic summary for each individual passage.
+Rules:
+- Use ONLY facts, methods, datasets, metrics, and numbers explicitly present in that passage.
+- Keep exact model/dataset names and exact numerical values in their original form (never convert words like "half" or "double" into new percentages or decimals absent from the passage).
+- Make each summary specific to its passage; avoid meta-openers ("This passage...", "The authors...") and plain-text any math.`;
 
 function summaryCacheKey(passage) {
   return crypto
@@ -282,6 +321,12 @@ export async function summarizePassageBatch(passages, onItemDone, { allowCache =
   const uncached = [];
 
   for (const p of passages) {
+    // Skip passages that already have a completed summary (e.g. during job retry)
+    if (p.ai?.summary && !hasUntracedMetrics(p.ai.summary, p.text)) {
+      results.set(p.id, p.ai);
+      onItemDone?.(p.id, p.ai);
+      continue;
+    }
     if (allowCache) {
       const hit = await cacheGet('passage_summary', summaryCacheKey(p));
       if (hit && hit.summary && !hasUntracedMetrics(hit.summary, p.text)) {
@@ -296,13 +341,10 @@ export async function summarizePassageBatch(passages, onItemDone, { allowCache =
   if (!uncached.length) return results;
 
   const blocks = uncached
-    .map((p) => {
-      const warn = p.formattingWarning ? ` [Note: ${p.formattingWarning}]` : '';
-      return `[${p.id} | Page ${p.page} | Section: ${p.section}]${warn}\n${p.text}`;
-    })
+    .map((p) => `[${p.id} | Page ${p.page} | ${p.section}]\n${p.text}`)
     .join('\n\n');
 
-  const prompt = `Paper: "${uncached[0].paperTitle}"\nGenerate an independent, non-repetitive summary for each passage (${uncached.map((p) => p.id).join(', ')}):\n\n${blocks}`;
+  const prompt = `Paper: "${uncached[0].paperTitle}"\nGenerate a distinct, non-repetitive summary for each passage (${uncached.map((p) => p.id).join(', ')}):\n\n${blocks}`;
 
   const parsed = await generateValidatedJson(prompt, PASSAGE_SUMMARY_SCHEMA, PASSAGE_SUMMARY_SYSTEM);
   const byId = new Map(
@@ -325,16 +367,18 @@ export async function summarizePassageBatch(passages, onItemDone, { allowCache =
       summary,
       focusAspect: clean(raw?.focus_aspect, 44) || p.section,
     };
-    await cacheSet('passage_summary', summaryCacheKey(p), validated);
+    if (allowCache) {
+      await cacheSet('passage_summary', summaryCacheKey(p), validated);
+    }
     results.set(p.id, validated);
     onItemDone?.(p.id, validated);
   }
 
   if (missingOrInvalid.length > 0) {
     const retryBlocks = missingOrInvalid
-      .map((p) => `[${p.id} | Page ${p.page} | Section: ${p.section}]\n${p.text}`)
+      .map((p) => `[${p.id} | Page ${p.page} | ${p.section}]\n${p.text}`)
       .join('\n\n');
-    const retryPrompt = `Paper: "${missingOrInvalid[0].paperTitle}"\nStrictly use ONLY facts and numbers verbatim from each passage and make every summary distinct. Summarize (${missingOrInvalid.map((p) => p.id).join(', ')}):\n\n${retryBlocks}`;
+    const retryPrompt = `Paper: "${missingOrInvalid[0].paperTitle}"\nStrictly use ONLY verbatim facts and exact numbers from each passage (do not invent percentages or decimals) and make every summary distinct. Summarize (${missingOrInvalid.map((p) => p.id).join(', ')}):\n\n${retryBlocks}`;
     const retryParsed = await generateValidatedJson(
       retryPrompt,
       PASSAGE_SUMMARY_SCHEMA,
@@ -356,7 +400,9 @@ export async function summarizePassageBatch(passages, onItemDone, { allowCache =
         summary,
         focusAspect: clean(raw?.focus_aspect, 44) || p.section,
       };
-      await cacheSet('passage_summary', summaryCacheKey(p), validated);
+      if (allowCache) {
+        await cacheSet('passage_summary', summaryCacheKey(p), validated);
+      }
       results.set(p.id, validated);
       onItemDone?.(p.id, validated);
     }
@@ -372,14 +418,14 @@ const PAPER_GRAPH_SCHEMA = {
   properties: {
     concepts: {
       type: 'array',
-      description: '8 to 13 most relevant, non-duplicate, evidence-supported research concepts from this paper.',
+      description: '8 to 12 most relevant, non-duplicate, evidence-supported research concepts from this paper.',
       items: {
         type: 'object',
         properties: {
           id: { type: 'string', description: 'Short ID: c1, c2, ...' },
           name: {
             type: 'string',
-            description: 'Concise, specific concept name (2-4 words, <= 30 chars, e.g. "Deep Learning", "Degradation Problem", "ResNet", "ImageNet", "Top-5 Error", "3.57% Top-5 Error").',
+            description: 'Concise specific concept name (2-4 words, <= 30 chars, e.g. "Sequence Transduction", "Transformer", "WMT 2014 En-De", "BLEU Score", "28.4 BLEU").',
           },
           category: { type: 'string', enum: NODE_CATEGORIES },
           explanation: {
@@ -389,7 +435,6 @@ const PAPER_GRAPH_SCHEMA = {
           passage_ids: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Exact passage IDs supporting this concept (e.g. ["P1", "P5"]).',
           },
         },
         required: ['id', 'name', 'category', 'explanation', 'passage_ids'],
@@ -397,7 +442,7 @@ const PAPER_GRAPH_SCHEMA = {
     },
     relationships: {
       type: 'array',
-      description: '8 to 14 explicit, evidence-supported directional relationships flowing along the paper’s research structure.',
+      description: '8 to 13 explicit, evidence-supported directional relationships.',
       items: {
         type: 'object',
         properties: {
@@ -406,7 +451,7 @@ const PAPER_GRAPH_SCHEMA = {
           target_id: { type: 'string' },
           explanation: {
             type: 'string',
-            description: 'Concise 1-sentence explanation of how the cited passage(s) explicitly support this link.',
+            description: 'Concise 1-sentence explanation of how the cited passage(s) support this link.',
           },
           passage_ids: {
             type: 'array',
@@ -420,36 +465,26 @@ const PAPER_GRAPH_SCHEMA = {
   required: ['concepts', 'relationships'],
 };
 
-const PAPER_GRAPH_SYSTEM = `Construct a simplified, high-clarity academic research knowledge graph (8 to 13 core concepts) from the paper's extracted passages and their summaries.
+const PAPER_GRAPH_SYSTEM = `Construct a simplified research knowledge graph (8-12 core concepts, 8-13 relationships) from the summarized passages.
+Categories (include ONLY those genuinely supported):
+- domain: Broad field (e.g. "Natural Language Processing")
+- topic: Specific problem/task (e.g. "Sequence Transduction")
+- methodology: Proposed model/mechanism or key baseline (e.g. "Transformer", "Multi-Head Attention")
+- dataset: Named dataset/benchmark (e.g. "WMT 2014 En-De")
+- setup: Central training/hardware detail if emphasized
+- metrics: Specific evaluation metric (e.g. "BLEU Score", "F1 Score")
+- finding: Key quantitative/empirical result (<= 5 words, e.g. "28.4 BLEU")
 
-Include ONLY categories genuinely supported by the paper (never force missing categories):
-- domain: Broad Research Domain (e.g., "Computer Vision", "Natural Language Processing")
-- topic: Specific Research Problem / Topic addressed (e.g., "Degradation Problem", "Sequence Transduction")
-- methodology: Proposed model/method, key sub-mechanism, or primary baseline (e.g., "ResNet", "Residual Learning", "Transformer")
-- dataset: Specific named dataset or benchmark (keep splits distinct if specified, e.g., "ImageNet", "WMT 2014 En-De")
-- setup: Key experimental setup detail if central (e.g., "SGD with Momentum", "8 P100 GPUs")
-- metrics: Specific evaluation metric when explicitly reported (e.g., "Top-5 Error Rate", "BLEU Score", "F1 Score")
-- finding: Key quantitative or empirical result (concise <= 5 words, e.g., "3.57% Top-5 Error", "28.4 BLEU on En-De")
-
-Use accurate top-down directional relationships (source -> relation -> target) matching the research flow:
-- domain -> encompasses -> topic
-- topic -> addressed_by -> methodology
-- methodology -> uses -> sub-methodology or setup
-- methodology -> compared_with -> baseline methodology
-- methodology -> trained_on / evaluated_on -> dataset
-- methodology or dataset -> evaluated_using -> metrics
-- methodology or metrics -> produces / improves / reduces -> finding
-
-Strict quality & accuracy rules:
-- Keep only the most important concepts; omit minor implementation trivia, generic terms ("Model", "Dataset", "Accuracy", "Experiment"), and duplicates.
-- Every concept and relationship MUST be explicitly supported by the cited passage_ids. Never infer unsupported links or invent numbers.`;
+Directional flow (source -> relation -> target):
+domain -> encompasses -> topic -> addressed_by -> methodology; methodology -> uses/compared_with -> methodology/setup; methodology -> trained_on/evaluated_on -> dataset; methodology/dataset -> evaluated_using -> metrics; methodology/metrics -> produces/improves/reduces -> finding.
+Omit generic filler ("Model", "Dataset", "Accuracy") and duplicates. Every item MUST cite exact supporting passage_ids without inventing numbers.`;
 
 export async function extractPaperGraphWithGemini(passages, paperTitle, { allowCache = false } = {}) {
   const digest = crypto
     .createHash('sha256')
     .update(
       `${GRAPH_SCHEMA_VERSION}|${config.geminiModel}|${paperTitle}|${passages
-        .map((p) => `${p.id}:p${p.page}:${p.ai?.summary || ''}:${p.text.slice(0, 120)}`)
+        .map((p) => `${p.id}:p${p.page}:${p.ai?.summary || ''}`)
         .join('||')}`,
     )
     .digest('hex');
@@ -461,15 +496,16 @@ export async function extractPaperGraphWithGemini(passages, paperTitle, { allowC
     }
   }
 
-  // Uses the already-generated passage summaries + concise key evidence snippet rather than re-processing the full PDF
+  // Reuses generated summaries + focus labels with a compact source anchor (avoids re-sending full passage text)
   const digestBlocks = passages
     .map((p) => {
+      const aspect = p.ai?.focusAspect ? ` (${p.ai.focusAspect})` : '';
       const sumLine = p.ai?.summary ? `Summary: ${p.ai.summary}\n` : '';
-      return `[${p.id} | Page ${p.page} | ${p.section}]\n${sumLine}Source Text: ${truncate(p.text, 340)}`;
+      return `[${p.id} | p.${p.page} | ${p.section}${aspect}]\n${sumLine}Anchor: ${truncate(p.text, 175)}`;
     })
     .join('\n\n');
 
-  const prompt = `Paper: "${paperTitle}"\nExtract the simplified research knowledge graph from the following ${passages.length} summarized passages:\n\n${digestBlocks}`;
+  const prompt = `Paper: "${paperTitle}"\nBuild the simplified knowledge graph from these ${passages.length} summarized passages:\n\n${digestBlocks}`;
 
   const parsed = await generateValidatedJson(prompt, PAPER_GRAPH_SCHEMA, PAPER_GRAPH_SYSTEM);
   const out = {
@@ -477,6 +513,8 @@ export async function extractPaperGraphWithGemini(passages, paperTitle, { allowC
     relationships: Array.isArray(parsed.relationships) ? parsed.relationships : [],
   };
 
-  await cacheSet('paper_graph', digest, out);
+  if (allowCache) {
+    await cacheSet('paper_graph', digest, out);
+  }
   return out;
 }

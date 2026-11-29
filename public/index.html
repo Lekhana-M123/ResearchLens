@@ -266,6 +266,10 @@
             Download PDF Report
           </a>
 
+          <button id="history-nav-btn" type="button" class="btn btn-ghost btn-sm">
+            Research History
+          </button>
+
           <button id="new-session-btn" type="button" class="btn btn-secondary btn-sm" hidden>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 5v14"></path>
@@ -423,9 +427,14 @@
               <h2 id="analyzed-paper-title" class="analyzed-paper-title"></h2>
               <p id="analyzed-paper-meta" class="section-subtitle"></p>
             </div>
-            <a id="banner-download-btn" href="#" class="btn btn-primary btn-sm" hidden download>
-              Download PDF Report
-            </a>
+            <div class="banner-actions">
+              <a id="banner-paper-btn" href="#" class="btn btn-ghost btn-sm" hidden download>
+                Original PDF
+              </a>
+              <a id="banner-download-btn" href="#" class="btn btn-primary btn-sm" hidden download>
+                Download PDF Report
+              </a>
+            </div>
           </div>
           <div id="timing-breakdown-row" class="timing-strip" hidden></div>
         </div>
@@ -519,6 +528,30 @@
         </div>
 
         <div id="passages-grid" class="passages-list"></div>
+      </section>
+
+      <!-- SECTION F: PERSISTENT PER-USER PREVIOUS ANALYSES / RESEARCH HISTORY -->
+      <section id="section-history" class="view-section" aria-labelledby="history-heading">
+        <div class="section-header-row">
+          <div>
+            <span class="eyebrow">Saved to Your Account</span>
+            <h2 id="history-heading" class="section-title">Previous Analyses &amp; Research History</h2>
+            <p class="section-subtitle">
+              Reopen any previously analyzed paper to inspect its extracted passages, individual summaries, knowledge graph, supporting evidence, and PDF report.
+            </p>
+          </div>
+          <button id="refresh-history-btn" type="button" class="btn btn-ghost btn-sm">
+            Refresh History
+          </button>
+        </div>
+
+        <div id="history-alert" class="notice notice-error" role="alert" hidden></div>
+        <div id="history-container" class="glass-card history-card">
+          <div id="history-empty" class="history-empty">
+            No saved analyses yet. Upload a research paper PDF above — your extracted passages, summaries, simplified knowledge graph, and PDF reports are automatically saved to your account.
+          </div>
+          <div id="history-list" class="history-list" hidden></div>
+        </div>
       </section>
     </main>
   </div>

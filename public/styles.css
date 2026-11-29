@@ -1072,8 +1072,16 @@ code {
 /* 6-KPI Dashboard & Paper Overview */
 #section-graph,
 #section-dashboard,
-#section-summaries {
+#section-summaries,
+#section-history {
   scroll-margin-top: 5.2rem;
+}
+
+.banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
 }
 
 .paper-overview-banner {
@@ -1674,6 +1682,105 @@ code {
 .concept-pill:hover {
   border-color: var(--border-bright);
   color: #fff;
+}
+
+/* Previous Analyses / Research History Section */
+#section-history {
+  margin-top: 2rem;
+}
+
+.history-card {
+  padding: 1.05rem 1.2rem;
+}
+
+.history-empty {
+  padding: 1.15rem 0.75rem;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.history-item {
+  padding: 0.9rem 1.05rem;
+  border-radius: var(--radius-md);
+  background: var(--surface-inner);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  transition: border-color 0.18s ease, background 0.18s ease;
+}
+
+.history-item:hover {
+  border-color: rgba(129, 140, 248, 0.34);
+}
+
+.history-item.is-active {
+  border-color: var(--cyan);
+  background: rgba(14, 47, 71, 0.38);
+}
+
+.history-info {
+  min-width: 240px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.history-title {
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.32;
+}
+
+.history-meta {
+  font-size: 0.77rem;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 0.45rem 0.85rem;
+  flex-wrap: wrap;
+}
+
+.history-error-note {
+  font-size: 0.76rem;
+  color: var(--err);
+}
+
+.history-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.48rem;
+  flex-wrap: wrap;
+}
+
+.pill-warn {
+  background: rgba(251, 191, 36, 0.16);
+  color: var(--warn);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+}
+
+.pill-active {
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--cyan);
+  border: 1px solid rgba(34, 211, 238, 0.36);
 }
 
 /* Responsive Breakpoints */

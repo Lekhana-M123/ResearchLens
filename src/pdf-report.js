@@ -89,14 +89,17 @@ function escapePdfString(str) {
   return str.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 }
 
-function measureText(text, fontSize, isBold = false) {
-  const s = toWinAnsiSafe(text);
+function measureSafeText(safeStr, fontSize, isBold = false) {
   const boldFactor = isBold ? 1.055 : 1.0;
   let units = 0;
-  for (let i = 0; i < s.length; i++) {
-    units += HELV_WIDTHS[s[i]] ?? 556;
+  for (let i = 0; i < safeStr.length; i++) {
+    units += HELV_WIDTHS[safeStr[i]] ?? 556;
   }
   return (units / 1000) * fontSize * boldFactor;
+}
+
+function measureText(text, fontSize, isBold = false) {
+  return measureSafeText(toWinAnsiSafe(text), fontSize, isBold);
 }
 
 function wrapLines(rawText, maxWidth, fontSize, isBold = false) {
@@ -108,14 +111,14 @@ function wrapLines(rawText, maxWidth, fontSize, isBold = false) {
   let current = '';
 
   for (const word of words) {
-    if (measureText(word, fontSize, isBold) > safeMax) {
+    if (measureSafeText(word, fontSize, isBold) > safeMax) {
       if (current) {
         lines.push(current);
         current = '';
       }
       let chunk = '';
       for (const ch of word) {
-        if (measureText(chunk + ch, fontSize, isBold) > safeMax && chunk) {
+        if (measureSafeText(chunk + ch, fontSize, isBold) > safeMax && chunk) {
           lines.push(chunk);
           chunk = ch;
         } else {
@@ -127,7 +130,7 @@ function wrapLines(rawText, maxWidth, fontSize, isBold = false) {
     }
 
     const candidate = current ? `${current} ${word}` : word;
-    if (measureText(candidate, fontSize, isBold) <= safeMax) {
+    if (measureSafeText(candidate, fontSize, isBold) <= safeMax) {
       current = candidate;
     } else {
       if (current) lines.push(current);

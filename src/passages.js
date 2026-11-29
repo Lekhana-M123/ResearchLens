@@ -61,8 +61,14 @@ const SECTION_PRIORITY = {
   Appendix: 2.5,
 };
 
+const WORD_TOKEN_RE = /[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g;
 export function wordCount(s) {
-  return (String(s || '').match(/[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*/g) || []).length;
+  if (!s) return 0;
+  const str = String(s);
+  let count = 0;
+  WORD_TOKEN_RE.lastIndex = 0;
+  while (WORD_TOKEN_RE.exec(str) !== null) count++;
+  return count;
 }
 
 export function sentenceSplit(text) {
@@ -135,31 +141,44 @@ function isProseLine(line, isFirstPageTop, hasOpenSentence = false) {
 }
 
 function chunkCompleteSentences(blockText) {
-  const rawSentences = sentenceSplit(blockText).filter((s) => {
+  const validSentences = [];
+  let totalWords = 0;
+
+  for (const s of sentenceSplit(blockText)) {
     const t = s.trim();
-    if (!/[.!?]["'”)\]]*$/.test(t)) return false;
-    if (/\b(?:a|an|the|and|or|of|to|for|with|by|as|into|from)\s*[.!?]["'”)\]]*$/i.test(t)) return false;
-    return wordCount(t) >= 6;
-  });
+    if (!/[.!?]["'”)\]]*$/.test(t)) continue;
+    if (/\b(?:a|an|the|and|or|of|to|for|with|by|as|into|from)\s*[.!?]["'”)\]]*$/i.test(t)) continue;
+    const w = wordCount(t);
+    if (w >= 6) {
+      validSentences.push({ text: t, words: w });
+      totalWords += w;
+    }
+  }
 
-  if (rawSentences.length < 2) return [];
-
-  const totalWords = rawSentences.reduce((sum, s) => sum + wordCount(s), 0);
-  if (totalWords <= 185) return [rawSentences.join(' ')];
+  if (validSentences.length < 2) return [];
+  if (totalWords <= 185) {
+    return [
+      {
+        text: validSentences.map((s) => s.text).join(' '),
+        words: totalWords,
+        sentenceCount: validSentences.length,
+      },
+    ];
+  }
 
   const chunks = [];
   let buf = [];
   let count = 0;
+  let remainingWords = totalWords;
 
-  for (let i = 0; i < rawSentences.length; i++) {
-    const s = rawSentences[i];
-    const w = wordCount(s);
-    buf.push(s);
-    count += w;
+  for (let i = 0; i < validSentences.length; i++) {
+    const item = validSentences[i];
+    buf.push(item.text);
+    count += item.words;
+    remainingWords -= item.words;
 
-    const remainingWords = rawSentences.slice(i + 1).reduce((acc, x) => acc + wordCount(x), 0);
     if (count >= 95 && buf.length >= 2 && remainingWords >= 50) {
-      chunks.push(buf.join(' '));
+      chunks.push({ text: buf.join(' '), words: count, sentenceCount: buf.length });
       buf = [];
       count = 0;
     }
@@ -167,20 +186,23 @@ function chunkCompleteSentences(blockText) {
 
   if (buf.length) {
     if (chunks.length && count < 45) {
-      chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${buf.join(' ')}`;
+      const prev = chunks[chunks.length - 1];
+      prev.text = `${prev.text} ${buf.join(' ')}`;
+      prev.words += count;
+      prev.sentenceCount += buf.length;
     } else {
-      chunks.push(buf.join(' '));
+      chunks.push({ text: buf.join(' '), words: count, sentenceCount: buf.length });
     }
   }
   return chunks;
 }
 
-function isMeaningfulPassage(text) {
-  const words = wordCount(text);
+function isMeaningfulPassage(text, precomputedWords = null, precomputedSentences = null) {
+  const words = precomputedWords ?? wordCount(text);
   if (words < 42 || words > 265 || text.length < 225) return false;
 
-  const sentences = sentenceSplit(text);
-  if (sentences.length < 2) return false;
+  const sentenceCount = precomputedSentences ?? sentenceSplit(text).length;
+  if (sentenceCount < 2) return false;
 
   const letters = (text.match(/[A-Za-z]/g) || []).length;
   const digits = (text.match(/[0-9]/g) || []).length;
@@ -220,9 +242,9 @@ export function extractPaperPassages(paper) {
       pendingLines.length = 0;
       if (currentSection === 'SKIP_SECTION') return;
 
-      for (const chunk of chunkCompleteSentences(joined)) {
-        if (!isMeaningfulPassage(chunk)) continue;
-        const words = wordCount(chunk);
+      for (const chunkObj of chunkCompleteSentences(joined)) {
+        const { text: chunk, words, sentenceCount } = chunkObj;
+        if (!isMeaningfulPassage(chunk, words, sentenceCount)) continue;
         const formattingWarning = detectFormattingIssue(chunk);
         const item = {
           paperTitle: paper.title,

@@ -1,5 +1,5 @@
-// Page-by-page local PDF text extraction (pdf.js via unpdf) preserving exact 1-based page numbers
-// and explicitly identifying any unreadable, blank, or figure-only pages.
+// Optimized page-by-page local PDF text extraction (pdf.js via unpdf) preserving exact 1-based page numbers,
+// shared embedded font caching across pages, early post-References bibliography fast-path, and SHA-256 memoization.
 import crypto from 'node:crypto';
 import { getDocumentProxy, extractText, getMeta } from 'unpdf';
 
@@ -12,18 +12,70 @@ export function looksLikePdf(buf) {
   return Boolean(buf && buf.length > 64 && buf.subarray(0, 1024).toString('latin1').includes('%PDF-'));
 }
 
+const ALPHA_WORD_RE = /[A-Za-z]{2,}/g;
 function countAlphaWords(text) {
-  return (String(text || '').match(/[A-Za-z]{2,}/g) || []).length;
+  if (!text) return 0;
+  let count = 0;
+  ALPHA_WORD_RE.lastIndex = 0;
+  while (ALPHA_WORD_RE.exec(text) !== null) count++;
+  return count;
 }
+
+const MAX_EXTRACTION_CACHE = 12;
+const extractionMemo = new Map();
+
+function getMemoizedExtraction(hash) {
+  if (!hash || !extractionMemo.has(hash)) return null;
+  const cached = extractionMemo.get(hash);
+  extractionMemo.delete(hash);
+  extractionMemo.set(hash, cached);
+  return {
+    pages: cached.pages,
+    readablePages: cached.readablePages,
+    unreadablePages: [...cached.unreadablePages],
+    words: cached.words,
+    title: cached.title,
+    pageTexts: cached.pageTexts.map((p) => ({ ...p })),
+  };
+}
+
+function setMemoizedExtraction(hash, result) {
+  if (!hash) return;
+  if (extractionMemo.size >= MAX_EXTRACTION_CACHE) {
+    const oldestKey = extractionMemo.keys().next().value;
+    extractionMemo.delete(oldestKey);
+  }
+  extractionMemo.set(hash, {
+    pages: result.pages,
+    readablePages: result.readablePages,
+    unreadablePages: [...result.unreadablePages],
+    words: result.words,
+    title: result.title,
+    pageTexts: result.pageTexts.map((p) => ({ ...p })),
+  });
+}
+
+const STANDALONE_REFS_HEADING_RE =
+  /^\s*(?:[0-9IVX]+(?:\.[0-9]+)*\.?\s+)?(?:references|bibliography|works\s+cited|literature\s+cited)\s*$/im;
 
 /**
  * Extracts and cleans per-page text of a research paper PDF, recording exact page word counts
  * and any pages where readable text could not be extracted.
  */
-export async function extractPdf(buffer, _hash, filename = '') {
+export async function extractPdf(buffer, hash = '', filename = '') {
+  const effectiveHash = hash || (buffer ? sha256(buffer) : '');
+  const memoHit = getMemoizedExtraction(effectiveHash);
+  if (memoHit) {
+    if (!memoHit.title || memoHit.title === 'Untitled Paper') {
+      memoHit.title = pickTitle('', memoHit.pageTexts[0]?.text || '', filename);
+    }
+    return memoHit;
+  }
+
   let pdf;
   try {
-    pdf = await getDocumentProxy(new Uint8Array(buffer));
+    // Allocate one isolated Uint8Array for pdf.js worker transfer while keeping caller/DB buffers intact
+    pdf = await getDocumentProxy(Uint8Array.from(buffer));
   } catch (err) {
     if (/password/i.test(err?.name || err?.message || '')) {
       throw new ExtractionError('PDF is password-protected and cannot be read.');
@@ -32,19 +84,35 @@ export async function extractPdf(buffer, _hash, filename = '') {
   }
 
   try {
-    const { totalPages, text: rawPages } = await extractText(pdf, { mergePages: false });
-    let metaTitle = '';
-    try {
-      metaTitle = (await getMeta(pdf))?.info?.Title || '';
-    } catch {
-      /* metadata is optional */
-    }
+    const [{ totalPages, text: rawPages }, metaTitle] = await Promise.all([
+      extractText(pdf, { mergePages: false }),
+      getMeta(pdf)
+        .then((m) => m?.info?.Title || '')
+        .catch(() => ''),
+    ]);
+
+    const minRefCutoffPage = Math.max(2, Math.floor(totalPages * 0.45));
+    let pastReferencesPage = false;
 
     const pageTexts = rawPages.map((raw, idx) => {
+      const pageNum = idx + 1;
+      if (pastReferencesPage) {
+        // Post-References bibliography pages only need lightweight word counting; passage extraction stops at References
+        return {
+          page: pageNum,
+          words: countAlphaWords(raw || ''),
+          text: '',
+        };
+      }
+
       const cleaned = cleanPageText(raw || '');
       const pageWords = countAlphaWords(cleaned);
+      if (pageNum >= minRefCutoffPage && STANDALONE_REFS_HEADING_RE.test(cleaned)) {
+        pastReferencesPage = true;
+      }
+
       return {
-        page: idx + 1,
+        page: pageNum,
         words: pageWords,
         text: cleaned,
       };
@@ -62,7 +130,7 @@ export async function extractPdf(buffer, _hash, filename = '') {
       );
     }
 
-    return {
+    const extracted = {
       pages: totalPages,
       readablePages,
       unreadablePages,
@@ -70,6 +138,9 @@ export async function extractPdf(buffer, _hash, filename = '') {
       title: pickTitle(metaTitle, pageTexts[0]?.text || '', filename),
       pageTexts,
     };
+
+    setMemoizedExtraction(effectiveHash, extracted);
+    return extracted;
   } catch (err) {
     if (err instanceof ExtractionError) throw err;
     throw new ExtractionError(`Text extraction failed: ${err.message}`);
@@ -83,6 +154,7 @@ export async function extractPdf(buffer, _hash, filename = '') {
 }
 
 function cleanPageText(raw) {
+  if (!raw) return '';
   return raw
     .normalize('NFKC')
     .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, ' ')
